@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS incidents (
   silent      INTEGER NOT NULL DEFAULT 0  -- 1 = service outage during an internet outage (not alerted)
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_monitor ON incidents(monitor_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_started ON incidents(started_at);
 
 -- Internet speed-test samples, pushed by the home speed agent (runs AT home so
 -- it measures the real home connection). Mbps are stored as REAL.
