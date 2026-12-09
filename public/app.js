@@ -5,7 +5,7 @@
 (() => {
   "use strict";
 
-  const REFRESH_MS = 20_000;
+  const REFRESH_MS = 60_000;
   const $ = (sel, root = document) => root.querySelector(sel);
 
   // ---- theme toggle (persisted) ----
@@ -45,7 +45,7 @@
     // The Test button lives in the speed panel, which renderSpeed() only rebuilds
     // on a status tick. If our owner state just changed (e.g. just signed in), the
     // panel was likely already rendered without the button — re-render it now so the
-    // button appears (or disappears) immediately instead of after the next 20s tick.
+    // button appears (or disappears) immediately instead of after the next 60s tick.
     if (canTest !== prevCanTest) {
       prevCanTest = canTest;
       if (lastSpeedData) renderSpeed(lastSpeedData);

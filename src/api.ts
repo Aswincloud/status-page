@@ -34,7 +34,7 @@ import {
   latencySeries,
   recentIncidents,
   speedSummary,
-  uptimePct,
+  uptimePct24h,
   uptimePctDays,
 } from "./stats";
 
@@ -392,7 +392,7 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
     // Effective current state: down if stale (covers a dead prober) or last was down.
     const currentUp = last ? last.up === 1 && !stale : false;
     const [u24, u7, u30, buckets, spark] = await Promise.all([
-      uptimePct(env.DB, m.id, 24 * 60 * 60 * 1000, now),
+      uptimePct24h(env.DB, m.id, now),
       uptimePctDays(env.DB, m.id, 7, now),
       uptimePctDays(env.DB, m.id, 30, now),
       dayBuckets(env.DB, m.id, now),
@@ -431,9 +431,10 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
 
   const res = json(
     { generated_at: now, overall, monitors: out, incidents, speed },
-    // Must be >= the frontend's REFRESH_MS (20s) or the entry expires just
-    // before every poll and the cache never returns a hit.
-    { headers: { "cache-control": "public, max-age=30" } },
+    // Must be >= the frontend's REFRESH_MS (60s) or the entry expires just
+    // before every poll and the cache never returns a hit. 120s keeps D1
+    // rows-read well inside the free tier (each miss reads ~1-2k rows).
+    { headers: { "cache-control": "public, max-age=120" } },
   );
   ctx.waitUntil(cache.put(cacheKey, res.clone()));
   return res;

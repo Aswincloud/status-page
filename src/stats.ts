@@ -3,27 +3,34 @@
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Uptime percentage over a trailing window, from RAW checks. Exact to the
-// millisecond, but reads every row in the window — only use it for short
-// windows (the 24h figure). For multi-day windows use uptimePctDays, which
-// reads the pre-aggregated daily_stats instead.
-export async function uptimePct(
+// Trailing-24h uptime percentage from daily_stats (2 rows) instead of the raw
+// `checks` table (~2,600 rows per monitor per call, which blew through the D1
+// free-tier rows-read quota on 9 Dec 2026). Today's bucket counts in full;
+// yesterday's is weighted by the share of it still inside the 24h window.
+// daily_stats is rolled up every minute, so this is at most ~1 minute behind.
+export async function uptimePct24h(
   db: D1Database,
   monitorId: string,
-  windowMs: number,
   now: number,
 ): Promise<number | null> {
-  const since = now - windowMs;
-  const row = await db
+  const todayIdx = Math.floor(now / DAY_MS);
+  const { results } = await db
     .prepare(
-      `SELECT COUNT(*) AS total, SUM(up) AS ups
-       FROM checks WHERE monitor_id = ? AND ts >= ?`,
+      `SELECT day_idx, total, ups FROM daily_stats
+       WHERE monitor_id = ? AND day_idx >= ?`,
     )
-    .bind(monitorId, since)
-    .first<{ total: number; ups: number | null }>();
-  if (!row || !row.total) return null;
-  const ups = row.ups ?? 0;
-  return (ups / row.total) * 100;
+    .bind(monitorId, todayIdx - 1)
+    .all<{ day_idx: number; total: number; ups: number }>();
+  const yWeight = 1 - (now - todayIdx * DAY_MS) / DAY_MS;
+  let total = 0;
+  let ups = 0;
+  for (const r of results ?? []) {
+    const w = r.day_idx === todayIdx ? 1 : yWeight;
+    total += r.total * w;
+    ups += r.ups * w;
+  }
+  if (total <= 0) return null;
+  return (ups / total) * 100;
 }
 
 // Uptime percentage over the trailing `days` UTC days, read from daily_stats.
