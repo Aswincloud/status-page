@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { defineConfig, devices } from "@playwright/test";
 import { E2E_INGEST_TOKEN, E2E_PORT } from "./e2e/constants";
 
@@ -6,9 +6,9 @@ import { E2E_INGEST_TOKEN, E2E_PORT } from "./e2e/constants";
 // schema.sql applied. Nothing points at production. No alert channel, broker
 // or session secret is configured, so the Worker makes no outbound calls, and
 // the browser context aborts every request that isn't to 127.0.0.1.
-for (const f of [".dev.vars", ".env"]) {
-  // wrangler dev would load these; they may hold real Resend/Slack tokens.
-  if (existsSync(f)) throw new Error(`e2e: refusing to run with ${f} present — it could hold real credentials.`);
+const localSecrets = readdirSync(".").filter((f) => f === ".dev.vars" || f.startsWith(".dev.vars.") || f === ".env" || f.startsWith(".env."));
+if (localSecrets.length) {
+  throw new Error(`e2e: refusing to run with ${localSecrets.join(", ")} present — they could hold real credentials.`);
 }
 
 const STATE = ".wrangler/e2e-state";
@@ -36,6 +36,12 @@ export default defineConfig({
     url: `http://127.0.0.1:${E2E_PORT}/api/health`,
     reuseExistingServer: false,
     timeout: 120_000,
-    env: { WRANGLER_SEND_METRICS: "false", CLOUDFLARE_API_TOKEN: "", CLOUDFLARE_ACCOUNT_ID: "" },
+    env: {
+      WRANGLER_SEND_METRICS: "false",
+      CLOUDFLARE_API_TOKEN: "",
+      CLOUDFLARE_ACCOUNT_ID: "",
+      // Belt and braces with the check above: never load .env* as dev vars.
+      CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false",
+    },
   },
 });
