@@ -44,8 +44,9 @@ describe("notify: channel dispatch", () => {
 
   it("a failing channel doesn't stop the others", async () => {
     net.overrides.push((c) => {
-      if (c.url.includes("slack.com")) throw new Error("slack down");
-      if (c.url.includes("resend.com")) return new Response("nope", { status: 500 });
+      const host = new URL(c.url).host;
+      if (host === "slack.com") throw new Error("slack down");
+      if (host === "api.resend.com") return new Response("nope", { status: 500 });
       return undefined;
     });
     await expect(notify(testEnv(), monitorRow(), { kind: "down", since: 0 })).resolves.toBeUndefined();
