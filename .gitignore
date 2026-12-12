@@ -8,3 +8,7 @@ prober/.env
 .ingest_token.secret
 speedagent/.env
 .control_token.secret
+
+# Playwright
+test-results/
+playwright-report/
