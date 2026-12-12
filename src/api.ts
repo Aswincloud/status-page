@@ -108,13 +108,14 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
     return json({ error: "unauthorized" }, { status: 401 });
   }
 
-  let body: { checks?: IncomingCheck[] };
+  let body: { checks?: IncomingCheck[] } | null;
   try {
     body = await req.json();
   } catch {
     return json({ error: "invalid json" }, { status: 400 });
   }
-  if (!Array.isArray(body.checks)) {
+  const incoming = body?.checks;
+  if (!Array.isArray(incoming)) {
     return json({ error: "missing checks[]" }, { status: 400 });
   }
 
@@ -122,7 +123,7 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
   let accepted = 0;
   const groupOf = (c: IncomingCheck): MonitorGroup => (c?.group === "internet" ? "internet" : "service");
   // Internet monitors first, so services in the same batch see the fresh line state.
-  const checks = [...body.checks].sort((a, b) => Number(groupOf(b) === "internet") - Number(groupOf(a) === "internet"));
+  const checks = [...incoming].sort((a, b) => Number(groupOf(b) === "internet") - Number(groupOf(a) === "internet"));
   for (const c of checks) {
     if (!c || typeof c.id !== "string" || typeof c.up !== "boolean") continue;
     const monitor: MonitorRow = {
@@ -150,13 +151,13 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
     return json({ error: "unauthorized" }, { status: 401 });
   }
 
-  let body: IncomingSpeedtest;
+  let body: IncomingSpeedtest | null;
   try {
     body = await req.json();
   } catch {
     return json({ error: "invalid json" }, { status: 400 });
   }
-  if (typeof body.download_mbps !== "number" || typeof body.upload_mbps !== "number") {
+  if (typeof body?.download_mbps !== "number" || typeof body.upload_mbps !== "number") {
     return json({ error: "download_mbps and upload_mbps required" }, { status: 400 });
   }
 
@@ -203,13 +204,13 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
   if (!env.RESEND_API_KEY || !env.ALERT_FROM) {
     return json({ error: "email_not_configured" }, { status: 503 });
   }
-  let body: { email?: string };
+  let body: { email?: unknown } | null;
   try {
     body = await req.json();
   } catch {
     return json({ error: "invalid_json" }, { status: 400 });
   }
-  const email = (body.email ?? "").trim().toLowerCase();
+  const email = (typeof body?.email === "string" ? body.email : "").trim().toLowerCase();
   if (!EMAIL_RE.test(email) || email.length > 254) {
     return json({ error: "invalid_email" }, { status: 400 });
   }
@@ -255,13 +256,13 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
 export async function handleSetThreshold(req: Request, env: Env): Promise<Response> {
   const email = await getSession(req, env);
   if (!email) return json({ error: "unauthorized" }, { status: 401 });
-  let body: { mbps?: number };
+  let body: { mbps?: number } | null;
   try {
     body = await req.json();
   } catch {
     return json({ error: "invalid_json" }, { status: 400 });
   }
-  const mbps = Number(body.mbps);
+  const mbps = Number(body?.mbps);
   if (!Number.isFinite(mbps) || mbps <= 0 || mbps > 100000) {
     return json({ error: "invalid_mbps" }, { status: 400 });
   }
