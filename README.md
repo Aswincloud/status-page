@@ -178,7 +178,7 @@ docker compose logs -f          # expect: "ok — ↓329.8 ↑333.4 Mbps · ping
 ```
 
 Each test uses real bandwidth (~25 MB down + ~10 MB up). Change the cadence with
-`INTERVAL_SECONDS` in `docker-compose.yml`. The image auto-detects x86_64 / arm64.
+`INTERVAL_SECONDS` in `docker-compose.yml`. The image auto-detects x86_64 / arm64 (the `node:26-alpine` base has no 32-bit ARM build, so armv7 hosts aren't supported).
 
 The agent also keeps a persistent **outbound WebSocket** to the Worker (held by a
 Durable Object) so an owner can trigger an **on-demand test** with no polling — see
