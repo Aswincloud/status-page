@@ -197,7 +197,22 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
 
 // ---- low-speed email subscriptions (public, double opt-in) -------------------
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Shape check for an address: something@domain.tld, no whitespace, one "@".
+// Plain string operations in linear time (the previous regex could backtrack
+// polynomially on crafted input).
+const MAX_EMAIL_LEN = 254;
+function looksLikeEmail(v: string): boolean {
+  if (v.length === 0 || v.length > MAX_EMAIL_LEN) return false;
+  for (let i = 0; i < v.length; i++) {
+    if (v[i].trim() === "") return false; // any whitespace character
+  }
+  const at = v.indexOf("@");
+  if (at <= 0 || at !== v.lastIndexOf("@")) return false;
+  const domain = v.slice(at + 1);
+  // a dot with at least one character on each side
+  const dot = domain.indexOf(".", 1);
+  return dot !== -1 && dot < domain.length - 1;
+}
 const SUBSCRIBE_WINDOW_MS = 60_000; // rate-limit window
 const SUBSCRIBE_MAX_PER_WINDOW = 5; // max new pending subscribes per window (anti-abuse)
 // Per-address gap between confirmation emails. Without it, repeating the request
@@ -271,7 +286,7 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
     return json({ error: "invalid_json" }, { status: 400 });
   }
   const email = (typeof body?.email === "string" ? body.email : "").trim().toLowerCase();
-  if (!EMAIL_RE.test(email) || email.length > 254) {
+  if (!looksLikeEmail(email)) {
     return json({ error: "invalid_email" }, { status: 400 });
   }
 

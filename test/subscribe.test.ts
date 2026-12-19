@@ -24,6 +24,23 @@ describe("POST /api/subscribe", () => {
     expect(await subs()).toEqual([]);
   });
 
+  it.each(["@example.test", "a@", "a@.test", "a@example.", "a@@example.test", "a@b@example.test", "a\t@example.test", "a@exa mple.test"])(
+    "rejects the malformed address %j",
+    async (email) => {
+      expect((await subscribe(email)).status).toBe(400);
+    },
+  );
+
+  it.each(["a@b.c", "first.last+tag@sub.example.test", "a@b..c", "a@.b.c"])("accepts %j like before", async (email) => {
+    expect((await subscribe(email)).status).toBe(200);
+  });
+
+  it("rejects a long adversarial address quickly", async () => {
+    const t0 = Date.now();
+    expect((await subscribe("!@" + "!.".repeat(100_000))).status).toBe(400);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   it("400s (not 500) on a JSON null body", async () => {
     const r = await call("/api/subscribe", { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
     expect(r.status).toBe(400);
