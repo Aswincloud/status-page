@@ -38,6 +38,15 @@ test("API: health, auth and routing", async ({ request }) => {
   expect(await (await request.get("/api/auth/providers")).json()).toEqual({ providers: [] });
 });
 
+test("static page and API share the baseline security headers", async ({ request }) => {
+  for (const path of ["/", "/app.js", "/api/health"]) {
+    const h = (await request.get(path)).headers();
+    expect(h["x-content-type-options"], path).toBe("nosniff");
+    expect(h["x-frame-options"], path).toBe("DENY");
+    expect(h["content-security-policy"], path).toBe("frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'");
+  }
+});
+
 test("API: the cron watchdog runs cleanly", async ({ request }) => {
   const r = await request.get("/__scheduled?cron=*+*+*+*+*");
   expect(r.ok()).toBeTruthy();
@@ -83,6 +92,25 @@ test("UI: renders the banner, monitors, incidents and speed with no outside requ
   await expect(page.locator("#incident-list")).toContainText("Broken Service");
   await expect(page.locator("#speed")).toBeVisible();
   await expect(page.locator("#updated")).toContainText("Updated");
+  await expect(page.locator(".site-foot")).toContainText("auto-refreshes every minute");
+
+  // The tab reflects the state: headline in the title, amber dot as the favicon.
+  await expect(page).toHaveTitle("Internet up · service issue — aswincloud status");
+  expect(decodeURIComponent((await page.locator('link[rel="icon"]').getAttribute("href"))!)).toContain("#ffd60a");
+  // Day bars carry a text summary for assistive tech.
+  await expect(page.locator("#monitors .daybar")).toHaveAttribute("role", "img");
+  await expect(page.locator("#monitors .daybar")).toHaveAttribute("aria-label", /Daily uptime|No uptime history/);
+
+  // Speed-alerts dialog: Tab stays inside it, Escape closes and restores focus.
+  await page.locator("#sub-open").click();
+  await expect(page.locator("#sub-email")).toBeFocused();
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate(() => !!document.activeElement?.closest("#sub-modal"))).toBe(true);
+  }
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#sub-modal")).toBeHidden();
+  await expect(page.locator("#sub-open")).toBeFocused();
 
   expect(errors).toEqual([]);
   expect(outside).toEqual([]);

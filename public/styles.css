@@ -279,6 +279,8 @@ body {
 .day.up { background: var(--up); }
 .day.down { background: var(--down); }
 .day.partial { background: var(--warn); }
+/* a brief blip (>= 99% up that day): between "up" and "partial" */
+.day.minor { background: #83d438; background: color-mix(in srgb, var(--up) 60%, var(--warn)); }
 .day.nodata { background: var(--nodata); }
 .day:hover { transform: scaleY(1.12); filter: brightness(1.12); }
 
