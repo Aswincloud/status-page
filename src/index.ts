@@ -33,9 +33,27 @@ import { handleCallback, handleLogin, handleLogout, handleProviders } from "./au
 
 export { AgentLink } from "./agent-link";
 
+// Endpoints a signed-in browser session can act on. The session cookie is
+// SameSite=Lax, which already keeps it off cross-site POST/PATCH; refusing a
+// foreign Origin outright is a second, independent check. Requests with no
+// Origin header (curl, cron, the control token) are unaffected.
+const SESSION_ACTIONS = new Set(["/api/request-test", "/api/subscribe", "/api/subscribe/threshold"]);
+
+function crossOrigin(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin");
+  return origin !== null && origin !== url.origin;
+}
+
 async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname;
+
+  if (SESSION_ACTIONS.has(p) && req.method !== "GET" && crossOrigin(req, url)) {
+    return new Response(JSON.stringify({ error: "cross-origin request refused" }), {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+  }
 
   if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env);
   if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env);

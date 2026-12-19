@@ -163,6 +163,45 @@ describe("owner controls", () => {
   });
 });
 
+describe("origin check on session-backed actions", () => {
+  const send = (path: string, method: string, origin: string | null, target: string, body?: unknown) =>
+    call(path, {
+      method,
+      headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }, testEnv(), target);
+
+  it("refuses a foreign Origin before doing anything, even with a valid session cookie", async () => {
+    const site = "https://status.example.test";
+    const cookie = await sessionCookie();
+    for (const [path, method, body] of [
+      ["/api/request-test", "POST", undefined],
+      ["/api/subscribe", "POST", { email: OWNER }],
+      ["/api/subscribe/threshold", "PATCH", { mbps: 10 }],
+    ] as const) {
+      for (const origin of ["https://evil.example.test", "https://status.example.test.evil.example", "http://status.example.test", "null"]) {
+        const r = await call(path, {
+          method,
+          headers: { "content-type": "application/json", origin, cookie },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }, testEnv(), site);
+        expect(r.status, `${method} ${path} from ${origin}`).toBe(403);
+      }
+    }
+    expect(await rows("SELECT * FROM subscribers")).toEqual([]);
+    expect(await rows("SELECT * FROM control")).toEqual([]);
+    expect(net.calls).toEqual([]);
+  });
+
+  it("same-origin and Origin-less requests pass through to the handler", async () => {
+    const site = "https://status.example.test";
+    expect((await send("/api/subscribe", "POST", site, site, { email: "a@example.test" })).status).toBe(200);
+    expect((await send("/api/subscribe", "POST", null, site, { email: "b@example.test" })).status).toBe(200);
+    expect((await send("/api/request-test", "POST", site, site)).status).toBe(401); // reached the auth check
+    expect((await send("/api/subscribe/threshold", "PATCH", null, site, { mbps: 10 })).status).toBe(401);
+  });
+});
+
 describe("agent link (Durable Object)", () => {
   it("agent-ws requires the ingest token", async () => {
     expect((await call("/api/agent-ws?token=nope", { headers: { upgrade: "websocket" } })).status).toBe(401);
