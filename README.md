@@ -78,7 +78,7 @@ straight away (one connection per cycle). Only a possible flip triggers the 5-sa
 
 - **Overall banner** — *All systems operational · Partial outage · Major outage*
 - **Per-monitor cards** with a live status pill
-- **90-day uptime bar** — hover any day for that day's uptime %
+- **90-day uptime bar** — hover any day for that day's uptime % (brief blips ≥ 99% are shaded lighter than real outages)
 - **Uptime %** over 24h / 7d / 30d
 - **Response-time chart** (last 2 hours, SVG, breaks the line on downtime)
 - **Internet speed graph** — real download/upload Mbps over time (current · avg · peak),
@@ -311,6 +311,8 @@ Open `http://localhost:8787`.
 - Tunables: `STALE_MS` (2 min) and `RETENTION_MS` (90 d) in `src/db.ts`; check
   interval in `prober/config.json` (`intervalSeconds`).
 - Secrets (`INGEST_TOKEN`, alert credentials) are **Cloudflare Worker secrets** — never committed.
+- Security headers (no framing, `nosniff`, referrer policy) are set in two places that must
+  stay in sync: `public/_headers` for the static page and `SECURITY_HEADERS` in `src/index.ts` for `/api/*`.
 
 ---
 
