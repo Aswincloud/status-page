@@ -169,6 +169,15 @@ describe("agent link (Durable Object)", () => {
     expect((await call("/api/agent-ws", { headers: { upgrade: "websocket" } }, testEnv({ INGEST_TOKEN: undefined }))).status).toBe(401);
   });
 
+  it("accepts the token as a Bearer header (current agents) and rejects a wrong one", async () => {
+    const hdr = (t: string) => ({ headers: { upgrade: "websocket", authorization: `Bearer ${t}` } });
+    expect((await call("/api/agent-ws", hdr("nope"))).status).toBe(401);
+    const r = await call("/api/agent-ws", hdr(INGEST));
+    expect(r.status).toBe(101);
+    r.webSocket!.accept();
+    r.webSocket!.close();
+  });
+
   it("an authenticated agent links up, answers pings, and receives on-demand test commands", async () => {
     const r = await call(`/api/agent-ws?token=${INGEST}`, { headers: { upgrade: "websocket" } });
     expect(r.status).toBe(101);

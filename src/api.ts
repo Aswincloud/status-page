@@ -463,11 +463,12 @@ export async function handleRequestTest(req: Request, env: Env): Promise<Respons
   return json({ ok: true, requestedAt: now });
 }
 
-// GET /api/agent-ws — the home agent opens its persistent link here (INGEST_TOKEN
-// via query, since WebSocket clients can't set Authorization headers everywhere).
+// GET /api/agent-ws — the home agent opens its persistent link here. The agent
+// sends INGEST_TOKEN as a Bearer header; `?token=` is still accepted so agents
+// built before that change keep working (a URL ends up in logs, a header doesn't).
 export async function handleAgentWs(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
-  const token = url.searchParams.get("token") ?? bearer(req);
+  const token = bearer(req) || (url.searchParams.get("token") ?? "");
   if (!env.INGEST_TOKEN || !constantTimeEqualString(token, env.INGEST_TOKEN)) {
     return new Response("unauthorized", { status: 401 });
   }
