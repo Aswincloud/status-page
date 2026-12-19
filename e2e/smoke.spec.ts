@@ -115,3 +115,29 @@ test("UI: renders the banner, monitors, incidents and speed with no outside requ
   expect(errors).toEqual([]);
   expect(outside).toEqual([]);
 });
+
+test("UI: uptime figures round down, never up to 100%", async ({ page }) => {
+  const day = Date.UTC(2026, 0, 1);
+  const monitor = {
+    id: "home-internet", name: "Home Internet", group: "internet", type: null, target: null, display: "ISP fiber",
+    up: true, stale: false, last_checked: Date.now(), last_latency_ms: 20,
+    uptime: { d1: 99.996, d7: 100, d30: 98.386 },
+    days: [
+      { day, state: "partial", uptime: 99.9653 }, // one failed check out of 2880
+      { day: day + 86_400_000, state: "up", uptime: 100 },
+    ],
+    latency: [{ ts: Date.now() - 60_000, latency_ms: 20 }, { ts: Date.now(), latency_ms: 20 }],
+  };
+  await page.route("**/api/status", (route) =>
+    route.fulfill({ json: { generated_at: Date.now(), overall: "operational", monitors: [monitor], incidents: [], speed: { latest: null, series: [] } } }),
+  );
+  await page.goto("/");
+  const stats = page.locator("#monitors .stat-val");
+  await expect(stats).toHaveText(["99.99%", "100%", "98.38%"]);
+  const cells = page.locator("#monitors .day");
+  await expect(cells.nth(0)).toHaveAttribute("data-tip", /· 99\.96% up$/);
+  await expect(cells.nth(0)).toHaveClass(/minor/);
+  await expect(cells.nth(1)).toHaveAttribute("data-tip", /· 100% up$/);
+  // A flat latency series gets distinct whole-number ticks.
+  await expect(page.locator("#monitors .chart-y span")).toHaveText(["19", "20", "21"]);
+});

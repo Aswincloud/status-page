@@ -408,7 +408,10 @@
   }
 
   // ---- helpers ----
-  const pct = (v) => (v == null ? "—" : `${v.toFixed(v >= 99.95 || v === 0 ? (v === 100 ? 0 : 2) : 2)}%`);
+  // Uptime figures round DOWN: 99.996% must never print as "100%" (and a day
+  // with a failed check must never read "100% up").
+  const uptimeNum = (v) => (v === 100 ? "100" : (Math.floor(v * 100) / 100).toFixed(2));
+  const pct = (v) => (v == null ? "—" : `${uptimeNum(v)}%`);
 
   function relTime(ts) {
     if (!ts) return "never";
@@ -886,7 +889,7 @@
         const label =
           d.state === "nodata"
             ? "No data"
-            : `${d.uptime != null ? d.uptime.toFixed(d.uptime === 100 ? 0 : 1) + "% up" : ""}`;
+            : `${d.uptime != null ? uptimeNum(d.uptime) + "% up" : ""}`;
         const date = new Date(d.day).toLocaleDateString(undefined, { month: "short", day: "numeric" });
         return `<div class="day ${dayClass(d)}" data-tip="${date} · ${label || d.state}"></div>`;
       })
