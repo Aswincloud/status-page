@@ -12,6 +12,12 @@ import {
   setControl,
 } from "./db";
 
+// Upper bound for one call to an alert provider. Alerts are sent while the
+// prober's ingest request (or the cron) is still running, so a provider that
+// accepts the connection and never answers must not hold that up indefinitely.
+const SEND_TIMEOUT_MS = 8_000;
+const sendTimeout = () => AbortSignal.timeout(SEND_TIMEOUT_MS);
+
 export interface AlertEvent {
   kind: "down" | "recovered";
   since: number; // unix ms the incident started
@@ -56,6 +62,7 @@ async function sendSlack(env: Env, monitor: MonitorRow, line: string, ev: AlertE
   try {
     const res = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
+      signal: sendTimeout(),
       headers: {
         authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
         "content-type": "application/json; charset=utf-8",
@@ -111,6 +118,7 @@ async function sendEmail(
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: sendTimeout(),
       headers: {
         authorization: `Bearer ${env.RESEND_API_KEY}`,
         "content-type": "application/json",
@@ -133,11 +141,14 @@ async function sendEmail(
 async function sendTelegram(env: Env, emoji: string, line: string): Promise<void> {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
   try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST",
+      signal: sendTimeout(),
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: `${emoji} ${line}` }),
     });
+    // Status only: the URL contains the bot token, so never log the request.
+    if (!res.ok) console.error("telegram send failed", res.status);
   } catch (err) {
     console.error("telegram send failed", err);
   }
@@ -188,6 +199,7 @@ async function resendSend(
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: sendTimeout(),
       headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
       body: JSON.stringify({
         from: env.ALERT_FROM,

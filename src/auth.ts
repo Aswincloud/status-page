@@ -113,6 +113,7 @@ export async function handleProviders(req: Request, env: Env): Promise<Response>
     const base = env.AUTH_BROKER_URL!.replace(/\/$/, "");
     const r = await fetch(`${base}/api/oauth/providers?site=${SITE_ID}`, {
       headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(5_000), // a slow broker falls back to the default list
     });
     if (!r.ok) return new Response(JSON.stringify(fallback), { headers });
     const body = (await r.json()) as { providers?: Array<{ id: string; name: string }> };
