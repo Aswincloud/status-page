@@ -316,17 +316,29 @@ export async function upsertPendingSubscriber(
     .run();
 }
 
-// Activate a pending subscriber by its confirm token. Returns the row if matched.
-export async function confirmSubscriber(db: D1Database, token: string, now: number): Promise<SubscriberRow | null> {
-  const row = await db.prepare(`SELECT * FROM subscribers WHERE confirm_token = ?`).bind(token).first<SubscriberRow>();
-  if (!row) return null;
-  if (row.status !== "active") {
-    await db
-      .prepare(`UPDATE subscribers SET status = 'active', confirmed_at = ? WHERE id = ?`)
-      .bind(now, row.id)
-      .run();
-  }
-  return row;
+// Activate a pending subscriber by its confirm token. The flip is a single
+// conditional UPDATE, so `activated` is true for exactly one request per
+// subscription: repeat clicks (or a mail scanner pre-fetching the link) find the
+// row already active and must not trigger another welcome email.
+export async function confirmSubscriber(
+  db: D1Database,
+  token: string,
+  now: number,
+): Promise<{ email: string; unsub_token: string; activated: boolean } | null> {
+  const flipped = await db
+    .prepare(
+      `UPDATE subscribers SET status = 'active', confirmed_at = ?
+       WHERE confirm_token = ? AND status <> 'active'
+       RETURNING email, unsub_token`,
+    )
+    .bind(now, token)
+    .first<{ email: string; unsub_token: string }>();
+  if (flipped) return { ...flipped, activated: true };
+  const row = await db
+    .prepare(`SELECT email, unsub_token FROM subscribers WHERE confirm_token = ?`)
+    .bind(token)
+    .first<{ email: string; unsub_token: string }>();
+  return row ? { ...row, activated: false } : null;
 }
 
 // Remove a subscriber by its unsubscribe token. Returns the email if matched.

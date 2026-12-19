@@ -217,13 +217,15 @@ export async function sendConfirmEmail(env: Env, email: string, confirmToken: st
 // Sent after a successful confirm.
 export async function sendWelcomeEmail(env: Env, email: string, unsubToken: string): Promise<boolean> {
   const unsub = `${publicOrigin(env)}/api/subscribe/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+  // The live threshold (owner-editable at runtime), not just the env default.
+  const threshold = await liveSpeedThreshold(env);
   const subject = "You're subscribed to aswincloud status alerts";
   const html = emailShell(`
       <strong style="font-size:17px">Subscription confirmed ✓</strong>
-      <p style="margin:12px 0 18px;font-size:14px;color:#5d6470">You'll get an email if the home internet speed drops below ${speedThreshold(env)} Mbps. We keep it quiet — at most one alert every few hours.</p>
+      <p style="margin:12px 0 18px;font-size:14px;color:#5d6470">You'll get an email if the home internet speed drops below ${threshold} Mbps. We keep it quiet — at most one alert every few hours.</p>
       <a href="${publicOrigin(env)}" style="display:inline-block;background:#14151a;color:#fff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px">View status page →</a>
       <p style="margin:16px 0 0;font-size:11px;color:#9aa0ab">Don't want these? <a href="${unsub}" style="color:#9aa0ab">Unsubscribe</a>.</p>`);
-  const text = `You're subscribed to aswincloud low-speed alerts (below ${speedThreshold(env)} Mbps).\n\nUnsubscribe: ${unsub}`;
+  const text = `You're subscribed to aswincloud low-speed alerts (below ${threshold} Mbps).\n\nUnsubscribe: ${unsub}`;
   return resendSend(env, email, subject, html, text);
 }
 

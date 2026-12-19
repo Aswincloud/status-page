@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { call, net, OWNER, rows, sessionCookie, testEnv } from "./helpers";
+import { CONFIRM_RESEND_GAP_MS } from "../src/api";
+import { setControl } from "../src/db";
+import { call, db, net, OWNER, rows, sessionCookie, testEnv } from "./helpers";
 
 const subscribe = (email: unknown, headers: Record<string, string> = {}, e = testEnv()) =>
   call("/api/subscribe", { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ email }) }, e);
@@ -72,10 +74,29 @@ describe("POST /api/subscribe", () => {
     expect(net.calls).toEqual([]);
   });
 
-  it("re-subscribing a pending address rotates the confirm token but keeps the unsubscribe token", async () => {
+  it("re-subscribing a pending address within the resend gap sends nothing and keeps the first link valid", async () => {
     await subscribe("alice@example.test");
     const before = (await subs())[0];
+    for (let i = 0; i < 3; i++) {
+      expect(await (await subscribe("alice@example.test")).json()).toEqual({ ok: true, status: "pending" });
+    }
+    expect(mails()).toHaveLength(1);
+    expect((await subs())[0].confirm_token).toBe(before.confirm_token);
+    expect(await (await call(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("You're subscribed");
+  });
+
+  it("repeats for one pending address don't use up the global rate limit", async () => {
+    for (let i = 0; i < 8; i++) await subscribe("alice@example.test");
+    expect((await subscribe("bob@example.test")).status).toBe(200);
+    expect(mails().map((m) => m.to[0])).toEqual(["alice@example.test", "bob@example.test"]);
+  });
+
+  it("re-subscribing a pending address after the gap rotates the confirm token but keeps the unsubscribe token", async () => {
     await subscribe("alice@example.test");
+    const before = (await subs())[0];
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + CONFIRM_RESEND_GAP_MS + 1);
+    await subscribe("alice@example.test");
+    expect(mails()).toHaveLength(2);
     const after = (await subs())[0];
     expect(after.confirm_token).not.toBe(before.confirm_token);
     expect(after.unsub_token).toBe(before.unsub_token);
@@ -101,14 +122,37 @@ describe("POST /api/subscribe", () => {
     expect(await r.json()).toEqual({ ok: true, status: "pending" });
   });
 
-  // Minor: the confirm token is not cleared on activation, so every later click
-  // of the same confirm link re-sends the welcome email. Reported, not fixed.
-  it.skip("a second click on a used confirm link does not re-send the welcome email", async () => {
+  it("a second click on a used confirm link does not re-send the welcome email", async () => {
     await subscribe("alice@example.test");
     const link = `/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`;
-    await call(link);
-    await call(link);
+    expect(await (await call(link)).text()).toContain("You're subscribed");
+    expect(await (await call(link)).text()).toContain("Already confirmed");
+    expect(mails()).toHaveLength(2); // confirm + ONE welcome
+    expect((await subs())[0].status).toBe("active");
+  });
+
+  it("concurrent clicks on the confirm link send exactly one welcome email", async () => {
+    await subscribe("alice@example.test");
+    const link = `/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`;
+    await Promise.all([call(link), call(link), call(link)]);
     expect(mails()).toHaveLength(2);
+  });
+
+  it("the welcome email quotes the live (owner-edited) threshold, not the env default", async () => {
+    await setControl(db(), "speed_alert_mbps", "80");
+    await subscribe("alice@example.test");
+    await call(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
+    expect(mails()[1].text).toContain("below 80 Mbps");
+    expect(mails()[1].html).toContain("below 80 Mbps");
+  });
+
+  it("confirm/unsubscribe pages are uncacheable, unindexed and send no referrer", async () => {
+    for (const path of ["/api/subscribe/confirm?token=bogus", "/api/subscribe/unsubscribe?token=bogus"]) {
+      const r = await call(path);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(r.headers.get("x-robots-tag")).toBe("noindex");
+    }
   });
 });
 
