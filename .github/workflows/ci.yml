@@ -41,6 +41,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # Black-box tests of the Docker prober (plain Node, 127.0.0.1 only).
+      - run: npm run test:prober
 
   e2e:
     name: E2E
