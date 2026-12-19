@@ -43,7 +43,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (p === "/api/can-test" && req.method === "GET") return handleCanTest(req, env);
   if (p === "/api/control-check" && req.method === "POST") return handleControlCheck(req, env);
   if (p === "/api/request-test" && req.method === "POST") return handleRequestTest(req, env);
-  if (p === "/api/status" && req.method === "GET") return handleStatus(req, env, ctx);
+  // HEAD is what many uptime checkers and `curl -I` send; the runtime drops the body.
+  if (p === "/api/status" && (req.method === "GET" || req.method === "HEAD")) return handleStatus(req, env, ctx);
 
   // Low-speed email subscriptions (public; double opt-in)
   if (p === "/api/subscribe" && req.method === "POST") return handleSubscribe(req, env);

@@ -167,6 +167,14 @@ describe("hardening", () => {
 });
 
 describe("misc routes", () => {
+  it("HEAD works on the read-only endpoints", async () => {
+    for (const path of ["/api/health", "/api/status"]) {
+      const r = await call(path, { method: "HEAD" });
+      expect(r.status).toBe(200);
+    }
+    expect((await call("/api/status", { method: "HEAD" })).headers.get("cache-control")).toBe("public, max-age=120");
+  });
+
   it("health and 404", async () => {
     expect(await (await call("/api/health")).text()).toBe("ok");
     const r = await call("/api/nope");
