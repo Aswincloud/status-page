@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { CONFIRM_RESEND_GAP_MS } from "../src/api";
-import { setControl } from "../src/db";
-import { call, db, net, OWNER, rows, sessionCookie, testEnv } from "./helpers";
+import { PENDING_SUBSCRIBER_TTL_MS, setControl } from "../src/db";
+import { call, db, net, OWNER, rows, runCron, sessionCookie, testEnv } from "./helpers";
 
 const subscribe = (email: unknown, headers: Record<string, string> = {}, e = testEnv()) =>
   call("/api/subscribe", { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ email }) }, e);
 type Sub = { email: string; status: string; confirm_token: string; unsub_token: string };
 const subs = () => rows<Sub>("SELECT email, status, confirm_token, unsub_token FROM subscribers ORDER BY id");
 const mails = () => net.to("api.resend.com").map((c) => c.body);
+/** Press the button on a confirm/unsubscribe landing page (the state-changing POST). */
+const press = (path: string) => call(path, { method: "POST" });
 const tokenFrom = (text: string, kind: "confirm" | "unsubscribe") =>
   decodeURIComponent(new RegExp(`/api/subscribe/${kind}\\?token=([^\\s"]+)`).exec(text)![1]);
 
@@ -44,14 +46,14 @@ describe("POST /api/subscribe", () => {
     await subscribe("alice@example.test");
     const confirmToken = tokenFrom(mails()[0].text, "confirm");
 
-    const c = await call(`/api/subscribe/confirm?token=${confirmToken}`);
-    expect(await c.text()).toContain("You're subscribed");
+    const c = await press(`/api/subscribe/confirm?token=${confirmToken}`);
+    expect(await c.text()).toContain("subscribed ✓");
     expect((await subs())[0].status).toBe("active");
     const unsub = tokenFrom(mails()[1].text, "unsubscribe");
 
-    expect(await (await call(`/api/subscribe/unsubscribe?token=${unsub}`)).text()).toContain("Unsubscribed");
+    expect(await (await press(`/api/subscribe/unsubscribe?token=${unsub}`)).text()).toContain("Unsubscribed");
     expect(await subs()).toEqual([]);
-    expect(await (await call(`/api/subscribe/unsubscribe?token=${unsub}`)).text()).toContain("Already removed");
+    expect(await (await press(`/api/subscribe/unsubscribe?token=${unsub}`)).text()).toContain("Already removed");
   });
 
   it("rejects missing or unknown confirm/unsubscribe tokens", async () => {
@@ -67,7 +69,7 @@ describe("POST /api/subscribe", () => {
 
   it("re-subscribing an active address sends nothing and doesn't reveal it", async () => {
     await subscribe("alice@example.test");
-    await call(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
+    await press(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
     net.reset();
     const r = await subscribe("alice@example.test");
     expect(await r.json()).toEqual({ ok: true, status: "pending" });
@@ -82,7 +84,7 @@ describe("POST /api/subscribe", () => {
     }
     expect(mails()).toHaveLength(1);
     expect((await subs())[0].confirm_token).toBe(before.confirm_token);
-    expect(await (await call(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("You're subscribed");
+    expect(await (await press(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("subscribed ✓");
   });
 
   it("repeats for one pending address don't use up the global rate limit", async () => {
@@ -100,7 +102,7 @@ describe("POST /api/subscribe", () => {
     const after = (await subs())[0];
     expect(after.confirm_token).not.toBe(before.confirm_token);
     expect(after.unsub_token).toBe(before.unsub_token);
-    expect(await (await call(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("Link expired");
+    expect(await (await press(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("Link expired");
   });
 
   it("rate-limits new pending subscribes to 5 a minute", async () => {
@@ -125,8 +127,8 @@ describe("POST /api/subscribe", () => {
   it("a second click on a used confirm link does not re-send the welcome email", async () => {
     await subscribe("alice@example.test");
     const link = `/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`;
-    expect(await (await call(link)).text()).toContain("You're subscribed");
-    expect(await (await call(link)).text()).toContain("Already confirmed");
+    expect(await (await press(link)).text()).toContain("subscribed ✓");
+    expect(await (await press(link)).text()).toContain("Already confirmed");
     expect(mails()).toHaveLength(2); // confirm + ONE welcome
     expect((await subs())[0].status).toBe("active");
   });
@@ -134,16 +136,90 @@ describe("POST /api/subscribe", () => {
   it("concurrent clicks on the confirm link send exactly one welcome email", async () => {
     await subscribe("alice@example.test");
     const link = `/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`;
-    await Promise.all([call(link), call(link), call(link)]);
+    await Promise.all([press(link), press(link), press(link)]);
     expect(mails()).toHaveLength(2);
   });
 
   it("the welcome email quotes the live (owner-edited) threshold, not the env default", async () => {
     await setControl(db(), "speed_alert_mbps", "80");
     await subscribe("alice@example.test");
-    await call(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
+    await press(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
     expect(mails()[1].text).toContain("below 80 Mbps");
     expect(mails()[1].html).toContain("below 80 Mbps");
+  });
+
+  it("opening the emailed links changes nothing: GET only shows a button", async () => {
+    await subscribe("alice@example.test");
+    const confirmToken = tokenFrom(mails()[0].text, "confirm");
+    for (let i = 0; i < 2; i++) {
+      const page = await (await call(`/api/subscribe/confirm?token=${confirmToken}`)).text();
+      expect(page).toContain('<form method="post" action="/api/subscribe/confirm">');
+      expect(page).toContain(`name="token" value="${confirmToken}"`);
+      expect(page).toContain("alice@example.test");
+    }
+    expect((await subs())[0].status).toBe("pending");
+    expect(mails()).toHaveLength(1); // no welcome email yet
+
+    await press(`/api/subscribe/confirm?token=${confirmToken}`);
+    const unsub = tokenFrom(mails()[1].text, "unsubscribe");
+    const page = await (await call(`/api/subscribe/unsubscribe?token=${unsub}`)).text();
+    expect(page).toContain('<form method="post" action="/api/subscribe/unsubscribe">');
+    expect((await subs())[0].status).toBe("active"); // still subscribed
+    expect(await (await call(`/api/subscribe/confirm?token=${confirmToken}`)).text()).toContain("Already confirmed");
+  });
+
+  it("the landing-page button posts the token as a form field", async () => {
+    await subscribe("alice@example.test");
+    const form = (token: string) => ({
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token }).toString(),
+    });
+    const c = await call("/api/subscribe/confirm", form(tokenFrom(mails()[0].text, "confirm")));
+    expect(await c.text()).toContain("subscribed ✓");
+    const u = await call("/api/subscribe/unsubscribe", form(tokenFrom(mails()[1].text, "unsubscribe")));
+    expect(await u.text()).toContain("Unsubscribed");
+    expect(await subs()).toEqual([]);
+    expect(await (await call("/api/subscribe/confirm", { method: "POST" })).text()).toContain("Invalid link");
+    expect(await (await call("/api/subscribe/unsubscribe", { method: "POST", body: "not a form" })).text()).toContain("Invalid link");
+  });
+
+  it("emails that carry an unsubscribe link also carry one-click List-Unsubscribe headers", async () => {
+    await subscribe("alice@example.test");
+    expect(mails()[0].headers).toBeUndefined(); // confirmation: nothing to unsubscribe from yet
+    await press(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
+    const welcome = mails()[1];
+    const url = `https://status.example.test/api/subscribe/unsubscribe?token=${(await subs())[0].unsub_token}`;
+    expect(welcome.headers).toEqual({ "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" });
+    // A mail provider's one-click request: POST to that URL with this exact body.
+    const r = await call(new URL(url).pathname + new URL(url).search, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "List-Unsubscribe=One-Click",
+    });
+    expect(await r.text()).toContain("Unsubscribed");
+    expect(await subs()).toEqual([]);
+  });
+
+  it("landing pages escape what they echo", async () => {
+    await db().prepare("INSERT INTO subscribers (email, status, confirm_token, unsub_token, created_at) VALUES (?, 'pending', ?, 'u', ?)")
+      .bind(`"><b>@example.test`, `t"><i>`, Date.now()).run();
+    const page = await (await call(`/api/subscribe/confirm?token=${encodeURIComponent('t"><i>')}`)).text();
+    expect(page).not.toContain("<b>");
+    expect(page).not.toContain("<i>");
+    expect(page).toContain("&lt;b&gt;@example.test");
+  });
+
+  it("the cron drops sign-ups left unconfirmed for a week, and nothing else", async () => {
+    const old = Date.now() - PENDING_SUBSCRIBER_TTL_MS - 1000;
+    const ins = (email: string, status: string, at: number) =>
+      db().prepare("INSERT INTO subscribers (email, status, confirm_token, unsub_token, created_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(email, status, `c-${email}`, `u-${email}`, at).run();
+    await ins("stale-pending@example.test", "pending", old);
+    await ins("old-active@example.test", "active", old);
+    await ins("fresh-pending@example.test", "pending", Date.now());
+    await runCron();
+    expect((await subs()).map((s) => s.email)).toEqual(["old-active@example.test", "fresh-pending@example.test"]);
   });
 
   it("confirm/unsubscribe pages are uncacheable, unindexed and send no referrer", async () => {
@@ -184,7 +260,7 @@ describe("PATCH /api/subscribe/threshold", () => {
 describe("speedtest → subscriber alert", () => {
   it("a slow sample reaches confirmed subscribers", async () => {
     await subscribe("alice@example.test");
-    await call(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
+    await press(`/api/subscribe/confirm?token=${tokenFrom(mails()[0].text, "confirm")}`);
     net.reset();
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3600_000);
     const r = await call("/api/speedtest", {

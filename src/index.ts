@@ -12,6 +12,8 @@ import {
   latestCheck,
   pruneOldChecks,
   pruneOldSpeedtests,
+  prunePendingSubscribers,
+  PENDING_SUBSCRIBER_TTL_MS,
 } from "./db";
 import {
   applyCheck,
@@ -45,8 +47,9 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
 
   // Low-speed email subscriptions (public; double opt-in)
   if (p === "/api/subscribe" && req.method === "POST") return handleSubscribe(req, env);
-  if (p === "/api/subscribe/confirm" && req.method === "GET") return handleSubscribeConfirm(req, env);
-  if (p === "/api/subscribe/unsubscribe" && req.method === "GET") return handleUnsubscribe(req, env);
+  // GET shows a page with a button; only the POST changes anything.
+  if (p === "/api/subscribe/confirm" && (req.method === "GET" || req.method === "POST")) return handleSubscribeConfirm(req, env);
+  if (p === "/api/subscribe/unsubscribe" && (req.method === "GET" || req.method === "POST")) return handleUnsubscribe(req, env);
   if (p === "/api/subscribe/threshold" && req.method === "PATCH") return handleSetThreshold(req, env);
 
   // Sign-in via the central OAuth broker (Google / GitHub / Microsoft)
@@ -124,5 +127,6 @@ export default {
     await pruneOldChecks(env.DB, now - RETENTION_MS);
     await pruneOldSpeedtests(env.DB, now - RETENTION_MS);
     await pruneOldDailyStats(env.DB, now);
+    await prunePendingSubscribers(env.DB, now - PENDING_SUBSCRIBER_TTL_MS);
   },
 };

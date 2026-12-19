@@ -11,7 +11,9 @@ import {
   confirmSubscriber,
   countPendingSince,
   getControl,
+  getSubscriberByConfirmToken,
   getSubscriberByEmail,
+  getSubscriberByUnsubToken,
   insertCheck,
   internetDown,
   markIncidentLoud,
@@ -206,15 +208,28 @@ export const CONFIRM_RESEND_GAP_MS = 5 * 60_000;
 const randToken = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
 
+const escapeHtml = (v: string) =>
+  v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
 // A tiny HTML page for the confirm/unsubscribe link landings (GET in a browser).
-function landingPage(title: string, body: string): Response {
-  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} · aswincloud status</title>
+// With `action`, the page shows a button that POSTs the token back: the link in
+// the email only ever *shows* this page, so software that merely fetches links
+// (mail security scanners, link previews) can't confirm or unsubscribe anyone.
+function landingPage(
+  title: string,
+  body: string,
+  action?: { path: string; token: string; label: string },
+): Response {
+  const button = action
+    ? `<form method="post" action="${escapeHtml(action.path)}"><input type="hidden" name="token" value="${escapeHtml(action.token)}"><button type="submit">${escapeHtml(action.label)}</button></form>`
+    : `<a href="https://status.aswincloud.com">Go to status page →</a>`;
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} · aswincloud status</title>
 <style>body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0b0b0f;color:#f2f2f7;display:grid;place-items:center;min-height:100vh;margin:0}
 .box{max-width:420px;text-align:center;padding:32px;border:1px solid #26262f;border-radius:14px;background:#15151c}
-h1{font-size:19px;margin:0 0 10px}p{color:#9a9aa6;font-size:14px;margin:0 0 20px}
-a{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px}</style>
-<div class="box"><h1>${title}</h1><p>${body}</p><a href="https://status.aswincloud.com">Go to status page →</a></div>`;
+h1{font-size:19px;margin:0 0 10px}p{color:#9a9aa6;font-size:14px;margin:0 0 20px}form{margin:0}
+a,button{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:none;font:inherit;font-size:13px;font-weight:600;padding:9px 16px;border:0;border-radius:8px;cursor:pointer}</style>
+<div class="box"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>${button}</div></html>`;
   // These URLs carry a subscriber's token: keep them out of caches, search
   // indexes and Referer headers.
   return new Response(html, {
@@ -225,6 +240,21 @@ a{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:none;fon
       "x-robots-tag": "noindex",
     },
   });
+}
+
+// The token for a confirm/unsubscribe request: the query string (the emailed
+// link, and RFC 8058 one-click POSTs from mail providers) or, for the button on
+// the landing page, the form body.
+async function linkToken(req: Request): Promise<string> {
+  const fromQuery = new URL(req.url).searchParams.get("token");
+  if (fromQuery) return fromQuery;
+  if (req.method !== "POST") return "";
+  try {
+    const v = (await req.formData()).get("token");
+    return typeof v === "string" ? v : "";
+  } catch {
+    return "";
+  }
 }
 
 // POST /api/subscribe { email } — creates a PENDING subscriber + sends a confirm
@@ -305,26 +335,55 @@ export async function handleSetThreshold(req: Request, env: Env): Promise<Respon
   return json({ ok: true, mbps: Math.round(mbps) });
 }
 
-// GET /api/subscribe/confirm?token=... — activate a pending subscriber.
+// /api/subscribe/confirm — activate a pending subscriber.
+//   GET  ?token=…  shows a "Confirm" button (changes nothing)
+//   POST           activates and sends the welcome email
 export async function handleSubscribeConfirm(req: Request, env: Env): Promise<Response> {
-  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const token = await linkToken(req);
   if (!token) return landingPage("Invalid link", "This confirmation link is missing its token.");
-  const row = await confirmSubscriber(env.DB, token, Date.now());
-  if (!row) return landingPage("Link expired", "This confirmation link is invalid or already used.");
-  // Only the request that actually activated the row sends the welcome email.
-  if (!row.activated) {
-    return landingPage("Already confirmed ✓", "This subscription is already active. Nothing more to do.");
+  const expired = () => landingPage("Link expired", "This confirmation link is invalid or already used.");
+  const already = () => landingPage("Already confirmed ✓", "This subscription is already active. Nothing more to do.");
+
+  if (req.method !== "POST") {
+    const sub = await getSubscriberByConfirmToken(env.DB, token);
+    if (!sub) return expired();
+    if (sub.status === "active") return already();
+    return landingPage(
+      "Confirm your subscription",
+      `Get an email at ${sub.email} if the home internet speed drops below the alert threshold.`,
+      { path: "/api/subscribe/confirm", token, label: "Confirm subscription" },
+    );
   }
+
+  const row = await confirmSubscriber(env.DB, token, Date.now());
+  if (!row) return expired();
+  // Only the request that actually activated the row sends the welcome email.
+  if (!row.activated) return already();
   await sendWelcomeEmail(env, row.email, row.unsub_token);
   return landingPage("You're subscribed ✓", "You'll get an email if the home internet speed drops below the alert threshold.");
 }
 
-// GET /api/subscribe/unsubscribe?token=... — remove a subscriber.
+// /api/subscribe/unsubscribe — remove a subscriber.
+//   GET  ?token=…  shows an "Unsubscribe" button (changes nothing)
+//   POST           removes the subscriber; also the target of the one-click
+//                  List-Unsubscribe header on every alert email (RFC 8058)
 export async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
-  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const token = await linkToken(req);
   if (!token) return landingPage("Invalid link", "This unsubscribe link is missing its token.");
+  const gone = () => landingPage("Already removed", "That subscription was already removed (or the link is invalid).");
+
+  if (req.method !== "POST") {
+    const sub = await getSubscriberByUnsubToken(env.DB, token);
+    if (!sub) return gone();
+    return landingPage("Unsubscribe?", `Stop sending speed alerts to ${sub.email}.`, {
+      path: "/api/subscribe/unsubscribe",
+      token,
+      label: "Unsubscribe",
+    });
+  }
+
   const email = await unsubscribeByToken(env.DB, token);
-  if (!email) return landingPage("Already removed", "That subscription was already removed (or the link is invalid).");
+  if (!email) return gone();
   return landingPage("Unsubscribed", "You won't receive any more speed alerts. You can re-subscribe anytime.");
 }
 

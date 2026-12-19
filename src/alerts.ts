@@ -174,13 +174,31 @@ function publicOrigin(env: Env): string {
 }
 
 // Low-overhead Resend send helper (subject + html + text + a single recipient).
-async function resendSend(env: Env, to: string, subject: string, html: string, text: string): Promise<boolean> {
+// `unsubUrl` adds the List-Unsubscribe headers, so mail clients show their own
+// "Unsubscribe" control (one-click POST, RFC 8058) next to the sender.
+async function resendSend(
+  env: Env,
+  to: string,
+  subject: string,
+  html: string,
+  text: string,
+  unsubUrl?: string,
+): Promise<boolean> {
   if (!env.RESEND_API_KEY || !env.ALERT_FROM) return false;
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.ALERT_FROM, to: [to], subject, html, text }),
+      body: JSON.stringify({
+        from: env.ALERT_FROM,
+        to: [to],
+        subject,
+        html,
+        text,
+        ...(unsubUrl
+          ? { headers: { "List-Unsubscribe": `<${unsubUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } }
+          : {}),
+      }),
     });
     if (!res.ok) {
       console.error("resend send failed", res.status, await res.text());
@@ -226,7 +244,7 @@ export async function sendWelcomeEmail(env: Env, email: string, unsubToken: stri
       <a href="${publicOrigin(env)}" style="display:inline-block;background:#14151a;color:#fff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px">View status page →</a>
       <p style="margin:16px 0 0;font-size:11px;color:#9aa0ab">Don't want these? <a href="${unsub}" style="color:#9aa0ab">Unsubscribe</a>.</p>`);
   const text = `You're subscribed to aswincloud low-speed alerts (below ${threshold} Mbps).\n\nUnsubscribe: ${unsub}`;
-  return resendSend(env, email, subject, html, text);
+  return resendSend(env, email, subject, html, text, unsub);
 }
 
 // Called on each new speed sample. If down OR up is below the threshold, email
@@ -263,7 +281,7 @@ export async function notifyLowSpeed(env: Env, downMbps: number, upMbps: number,
       <a href="${origin}" style="display:inline-block;background:#14151a;color:#fff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px">View status page →</a>
       <p style="margin:16px 0 0;font-size:11px;color:#9aa0ab"><a href="${unsub}" style="color:#9aa0ab">Unsubscribe</a></p>`);
     const text = `Home internet is slow. ${detail}\n\nView: ${origin}\nUnsubscribe: ${unsub}`;
-    const ok = await resendSend(env, s.email, subject, html, text);
+    const ok = await resendSend(env, s.email, subject, html, text, unsub);
     if (ok) await markSubscriberAlerted(env.DB, s.id, ts);
   }
 }
