@@ -618,7 +618,10 @@
       // tight band → partial baseline lift (keeps some zero context)
       lo = Math.max(0, dMin - range * 1.2 - dMax * 0.04);
     }
-    const step = niceNum((dMax - lo) / 3 || 1, true);
+    // Tick labels are whole numbers (fmtTick), so never step by less than 1:
+    // a flat series (e.g. a steady 20 ms) used to get ticks 19.2, 19.4, … which
+    // all printed as "19"/"20" several times over.
+    const step = Math.max(1, niceNum((dMax - lo) / 3 || 1, true));
     const base = Math.max(0, Math.floor(lo / step) * step);
     const headroom = (dMax - base) * 0.04;
     let top = Math.ceil((dMax + headroom) / step) * step;
