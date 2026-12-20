@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { applyCheck } from "../src/api";
-import { RETENTION_MS, STALE_MS } from "../src/db";
-import { db, ingest, internet, monitorRow, net, rows, runCron, service, testEnv } from "./helpers";
+import { PENDING_SUBSCRIBER_TTL_MS, RETENTION_MS, STALE_MS, WATCHDOG_FILL_MS } from "../src/db";
+import { call, db, ingest, internet, monitorRow, net, rows, runCron, service, testEnv } from "./helpers";
 
 type Incident = { id: number; monitor_id: string; started_at: number; resolved_at: number | null; silent: number };
 const incidents = () => rows<Incident>("SELECT * FROM incidents ORDER BY id");
@@ -143,6 +143,107 @@ describe("cron watchdog", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps recording downtime while the prober stays silent, without new incidents or alerts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = 20_000 * 86_400_000 + 3_600_000; // 01:00 UTC, so the whole test sits in one UTC day
+      vi.setSystemTime(t0);
+      await ingest([service(true)]);
+      // The prober dies. One cron tick a minute for the next hour.
+      for (let min = 3; min <= 62; min++) {
+        vi.setSystemTime(t0 + min * 60_000);
+        await runCron();
+      }
+      const checks = await rows<{ up: number; source: string }>("SELECT up, source FROM checks ORDER BY id");
+      expect(checks).toHaveLength(61);
+      expect(checks.slice(1).every((c) => c.up === 0 && c.source === "watchdog")).toBe(true);
+      expect(await incidents()).toHaveLength(1);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+
+      // An hour of silence now weighs like an hour, not like one failed check.
+      const s = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(s.monitors[0]).toMatchObject({ up: false, stale: true });
+      expect(s.monitors[0].uptime.d1).toBeLessThan(5);
+
+      // The prober comes back: the incident closes and the monitor is live again.
+      vi.setSystemTime(t0 + 63 * 60_000);
+      await ingest([service(true)]);
+      expect((await incidents())[0].resolved_at).toBe(t0 + 63 * 60_000);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN", "🟢 Torrent recovered"]);
+      const after = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(after.monitors[0]).toMatchObject({ up: true, stale: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("also fills in when the prober dies while the monitor was already down", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([service(false)]);
+      // Still reporting: nothing for the watchdog to do.
+      vi.setSystemTime(1_000_000 + 60_000);
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(1);
+      vi.setSystemTime(1_000_000 + STALE_MS + 1);
+      await runCron();
+      expect(await rows("SELECT up, source FROM checks ORDER BY id")).toEqual([
+        { up: 0, source: "prober" },
+        { up: 0, source: "watchdog" },
+      ]);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops filling in once the outage is older than the cap (e.g. a monitor removed from the prober)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([service(true)]);
+      vi.setSystemTime(1_000_000 + STALE_MS + 1);
+      await runCron(); // opens the incident
+      vi.setSystemTime(1_000_000 + STALE_MS + 1 + WATCHDOG_FILL_MS - 1);
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(3);
+      vi.setSystemTime(1_000_000 + STALE_MS + 1 + WATCHDOG_FILL_MS + 60_000);
+      await runCron();
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failing step doesn't cancel the rest of the tick", async () => {
+    const now = Date.now();
+    await ingest([service(true)]);
+    await db()
+      .prepare("INSERT INTO subscribers (email, status, confirm_token, unsub_token, created_at) VALUES ('old@example.test', 'pending', 'c', 'u', ?)")
+      .bind(now - PENDING_SUBSCRIBER_TTL_MS - 60_000)
+      .run();
+    // A D1 binding whose "latest check" query fails: the watchdog step throws.
+    const real = db();
+    const flaky = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("FROM checks WHERE monitor_id")) throw new Error("D1 unavailable");
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    await runCron(testEnv({ DB: flaky as D1Database }));
+    // The rollup and the prunes still ran.
+    expect(await rows("SELECT total FROM daily_stats")).toEqual([{ total: 1 }]);
+    expect(await rows("SELECT id FROM subscribers")).toEqual([]);
   });
 
   it("leaves fresh monitors alone", async () => {

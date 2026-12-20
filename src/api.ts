@@ -6,7 +6,7 @@ import {
   IncomingSpeedtest,
   MonitorGroup,
   MonitorRow,
-  STALE_MS,
+  proberSilent,
   activateSubscriber,
   confirmSubscriber,
   countPendingSince,
@@ -503,7 +503,9 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
   const out = [];
   for (const m of monitors) {
     const last = await latestCheck(env.DB, m.id);
-    const stale = !last || now - last.ts > STALE_MS;
+    // Stale = the prober has gone quiet (nothing recent, or only the cron
+    // watchdog's fill-in rows since).
+    const stale = proberSilent(last, now);
     // Effective current state: down if stale (covers a dead prober) or last was down.
     const currentUp = last ? last.up === 1 && !stale : false;
     const [u24, u7, u30, buckets, spark] = await Promise.all([

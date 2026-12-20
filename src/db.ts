@@ -59,6 +59,11 @@ export interface IncomingCheck {
 
 // How long without a fresh check before a monitor is considered stale/down.
 export const STALE_MS = 120_000; // 2 minutes
+// While the prober stays silent the cron watchdog keeps recording one "down"
+// check a minute, so uptime figures count the whole gap (see watchdog() in
+// index.ts). It stops this long after the outage began: a monitor that was
+// removed from the prober's config must not collect rows forever.
+export const WATCHDOG_FILL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 // How long raw checks are retained.
 export const RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 // How many UTC days of aggregated history daily_stats keeps (drives the bar).
@@ -114,15 +119,26 @@ export async function listMonitors(db: D1Database): Promise<MonitorRow[]> {
   return results ?? [];
 }
 
+export interface LatestCheck {
+  ts: number;
+  up: number;
+  latency_ms: number | null;
+  source: string; // 'prober' | 'watchdog'
+}
+
 // Most recent check for a monitor (null if none yet).
-export async function latestCheck(
-  db: D1Database,
-  monitorId: string,
-): Promise<{ ts: number; up: number; latency_ms: number | null } | null> {
+export async function latestCheck(db: D1Database, monitorId: string): Promise<LatestCheck | null> {
   return await db
-    .prepare(`SELECT ts, up, latency_ms FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT 1`)
+    .prepare(`SELECT ts, up, latency_ms, source FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT 1`)
     .bind(monitorId)
-    .first<{ ts: number; up: number; latency_ms: number | null }>();
+    .first<LatestCheck>();
+}
+
+// Has the prober gone quiet for this monitor? True when there is no check, the
+// newest one is older than STALE_MS, or the newest one was written by the cron
+// watchdog (which only writes while the prober is silent).
+export function proberSilent(last: LatestCheck | null, now: number): boolean {
+  return !last || last.source === "watchdog" || now - last.ts > STALE_MS;
 }
 
 // The currently-open incident for a monitor, if any.

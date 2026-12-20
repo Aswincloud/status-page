@@ -4,12 +4,16 @@
 
 import {
   Env,
+  MonitorRow,
   RETENTION_MS,
   rollupDaily,
   pruneOldDailyStats,
-  STALE_MS,
+  WATCHDOG_FILL_MS,
+  insertCheck,
   listMonitors,
   latestCheck,
+  openIncident,
+  proberSilent,
   pruneOldChecks,
   pruneOldSpeedtests,
   prunePendingSubscribers,
@@ -129,23 +133,61 @@ export default {
   // Cron: every minute. Watchdog for dead probers + retention.
   async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     const now = Date.now();
-    const monitors = await listMonitors(env.DB);
-
-    for (const m of monitors) {
-      const last = await latestCheck(env.DB, m.id);
-      // If the newest check is stale and not already recorded as down, write a
-      // synthetic watchdog "down" so a dead prober/server surfaces as an outage.
-      if (last && now - last.ts > STALE_MS && last.up === 1) {
-        await applyCheck(env, m, false, null, now, "watchdog");
+    // Each step stands alone: one failing (a D1 hiccup, one odd monitor) must
+    // not cancel the ones after it. Without this, an error in the watchdog loop
+    // also skipped the rollup and every prune for that minute.
+    const step = async (name: string, fn: () => Promise<void>) => {
+      try {
+        await fn();
+      } catch (err) {
+        console.error(`cron step failed: ${name}`, err);
       }
+    };
+
+    let monitors: MonitorRow[] = [];
+    await step("list monitors", async () => {
+      monitors = await listMonitors(env.DB);
+    });
+    for (const m of monitors) {
+      await step(`watchdog ${m.id}`, () => watchdog(env, m, now));
     }
 
     // Fold the last minute of checks into daily_stats before pruning, so the
     // aggregate history is never missing rows that retention is about to drop.
-    await rollupDaily(env.DB);
-    await pruneOldChecks(env.DB, now - RETENTION_MS);
-    await pruneOldSpeedtests(env.DB, now - RETENTION_MS);
-    await pruneOldDailyStats(env.DB, now);
-    await prunePendingSubscribers(env.DB, now - PENDING_SUBSCRIBER_TTL_MS);
+    let rolledUp = false;
+    await step("rollup", async () => {
+      await rollupDaily(env.DB);
+      rolledUp = true;
+    });
+    // Raw checks that were never folded in must not be pruned.
+    if (rolledUp) await step("prune checks", () => pruneOldChecks(env.DB, now - RETENTION_MS));
+    await step("prune speedtests", () => pruneOldSpeedtests(env.DB, now - RETENTION_MS));
+    await step("prune daily stats", () => pruneOldDailyStats(env.DB, now));
+    await step("prune pending subscribers", () => prunePendingSubscribers(env.DB, now - PENDING_SUBSCRIBER_TTL_MS));
   },
 };
+
+// Minimum spacing between two watchdog rows for one monitor (the cron fires
+// every 60s; this only guards against a duplicate or early invocation).
+const WATCHDOG_MIN_GAP_MS = 45_000;
+
+// One monitor's share of the cron tick, for when the prober has gone quiet.
+//   last check up    → record a synthetic "down" through applyCheck, which opens
+//                      the incident and alerts: a dead prober/server surfaces as
+//                      an outage instead of a silent green.
+//   last check down  → keep recording one "down" a minute. Uptime % and the day
+//                      bar are computed from check counts, so without these rows
+//                      a three-hour silence weighed the same as a single failed
+//                      check while the page and the incident both said "down".
+async function watchdog(env: Env, m: MonitorRow, now: number): Promise<void> {
+  const last = await latestCheck(env.DB, m.id);
+  if (!last || !proberSilent(last, now)) return;
+  if (last.up === 1) {
+    await applyCheck(env, m, false, null, now, "watchdog");
+    return;
+  }
+  if (now - last.ts < WATCHDOG_MIN_GAP_MS) return;
+  const incident = await openIncident(env.DB, m.id);
+  if (!incident || now - incident.started_at > WATCHDOG_FILL_MS) return;
+  await insertCheck(env.DB, m.id, now, false, null, "watchdog");
+}
