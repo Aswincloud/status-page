@@ -59,8 +59,8 @@ export interface IncomingCheck {
 
 // How long without a fresh check before a monitor is considered stale/down.
 export const STALE_MS = 120_000; // 2 minutes
-// While the prober stays silent the cron watchdog keeps recording one "down"
-// check a minute, so uptime figures count the whole gap (see watchdog() in
+// While the prober stays silent the cron watchdog keeps recording "down" checks
+// at the prober's own rate, so uptime figures count the whole gap (see watchdog() in
 // index.ts). It stops this long after the outage began: a monitor that was
 // removed from the prober's config must not collect rows forever. If the prober
 // is alive at that point, the monitor's incident is closed too (it is retired).
@@ -113,6 +113,30 @@ export async function insertCheck(
     )
     .bind(monitorId, ts, up ? 1 : 0, up ? latencyMs : null, source)
     .run();
+}
+
+// How many checks a minute the prober was sending for this monitor in the
+// `windowMs` before `before`. Used by the watchdog to record a silence at the
+// prober's own rate. An index range read of a few dozen rows.
+export async function proberChecksPerMinute(
+  db: D1Database,
+  monitorId: string,
+  before: number,
+  windowMs = 10 * 60_000,
+): Promise<number> {
+  const row = await db
+    .prepare(`SELECT COUNT(*) AS n FROM checks WHERE monitor_id = ? AND ts >= ? AND ts < ? AND source = 'prober'`)
+    .bind(monitorId, before - windowMs, before)
+    .first<{ n: number }>();
+  return ((row?.n ?? 0) * 60_000) / windowMs;
+}
+
+// Record `count` watchdog "down" checks spread evenly over the minute ending at `now`.
+export async function insertWatchdogFill(db: D1Database, monitorId: string, now: number, count: number): Promise<void> {
+  const stmt = db.prepare(`INSERT INTO checks (monitor_id, ts, up, latency_ms, source) VALUES (?, ?, 0, NULL, 'watchdog')`);
+  const gap = 60_000 / count;
+  // Oldest first, so the newest row (ts = now) also has the highest id.
+  await db.batch(Array.from({ length: count }, (_, i) => stmt.bind(monitorId, Math.round(now - (count - 1 - i) * gap))));
 }
 
 export async function listMonitors(db: D1Database): Promise<MonitorRow[]> {

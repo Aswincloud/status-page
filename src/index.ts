@@ -10,10 +10,11 @@ import {
   rollupDaily,
   pruneOldDailyStats,
   WATCHDOG_FILL_MS,
-  insertCheck,
+  insertWatchdogFill,
   listMonitors,
   latestCheck,
   openIncident,
+  proberChecksPerMinute,
   proberSilent,
   resolveIncident,
   pruneOldChecks,
@@ -180,18 +181,17 @@ export default {
 // Minimum spacing between two watchdog rows for one monitor (the cron fires
 // every 60s; this only guards against a duplicate or early invocation).
 const WATCHDOG_MIN_GAP_MS = 45_000;
+// Ceiling on fill-in rows per monitor per tick (a prober checking every 10s).
+const WATCHDOG_MAX_ROWS_PER_TICK = 6;
 
 // One monitor's share of the cron tick, for when the prober has gone quiet.
 //   last check up    → record a synthetic "down" through applyCheck, which opens
 //                      the incident and alerts: a dead prober/server surfaces as
 //                      an outage instead of a silent green.
-//   last check down  → keep recording one "down" a minute. Uptime % and the day
+//   last check down  → keep recording "down" at the prober's own rate. Uptime % and the day
 //                      bar are computed from check counts, so without these rows
 //                      a three-hour silence weighed the same as a single failed
 //                      check while the page and the incident both said "down".
-//                      (An approximation: the prober checks every 30s by
-//                      default, so a silent minute still weighs about half as
-//                      much as a probed one.)
 async function watchdog(
   env: Env,
   m: MonitorRow,
@@ -208,7 +208,12 @@ async function watchdog(
   const incident = await openIncident(env.DB, m.id);
   if (!incident) return;
   if (now - incident.started_at <= WATCHDOG_FILL_MS) {
-    await insertCheck(env.DB, m.id, now, false, null, "watchdog");
+    // As many rows as the prober would have sent this minute (two at the default
+    // 30s interval), so silent time weighs the same as probed time. The rate is
+    // read from the ten minutes before the outage began.
+    const rate = await proberChecksPerMinute(env.DB, m.id, incident.started_at);
+    const count = Math.min(WATCHDOG_MAX_ROWS_PER_TICK, Math.max(1, Math.round(rate)));
+    await insertWatchdogFill(env.DB, m.id, now, count);
     return;
   }
   // Silent for the whole fill window while the prober reports other monitors:

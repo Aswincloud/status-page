@@ -47,7 +47,7 @@ home and pushes heartbeats in.
 |---|---|
 | 🌐 **Home internet is down** | The direct TCP check to the home line fails → pushes `down` → recorded, incident opened, alerts fire. Services behind it show *Unreachable* and don't send their own alerts. |
 | 🧩 **One service is down** (line fine) | That service's check fails → banner shows *partial*, the service alerts on its own. |
-| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage, then one "down" check a minute until the prober is back (for up to 7 days), so the uptime figures cover the whole gap. No silent green. |
+| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage, then keeps recording "down" checks at the prober's usual rate until it is back (for up to 7 days), so the uptime figures cover the whole gap. No silent green. |
 
 ### Internet vs services
 

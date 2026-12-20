@@ -179,6 +179,36 @@ describe("cron watchdog", () => {
     }
   });
 
+  it("fills in at the prober's own rate, so silent time weighs the same as probed time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = 20_000 * 86_400_000 + 3_600_000; // 01:00 UTC
+      // A healthy prober: a check every 30s for 30 minutes (60 up checks).
+      for (let i = 0; i < 60; i++) {
+        vi.setSystemTime(t0 + i * 30_000);
+        await ingest([service(true)]);
+      }
+      // Then silence. The cron ticks once a minute for the next 30 minutes.
+      const died = t0 + 60 * 30_000;
+      for (let min = 1; min <= 30; min++) {
+        vi.setSystemTime(died + min * 60_000);
+        await runCron();
+      }
+      const fill = await rows<{ ts: number }>("SELECT ts FROM checks WHERE source = 'watchdog' ORDER BY id");
+      // Tick 2 opens the incident (1 row); ticks 3..30 add two rows each, 30s apart.
+      expect(fill).toHaveLength(1 + 28 * 2);
+      expect(fill.at(-1)!.ts - fill.at(-2)!.ts).toBe(30_000);
+      expect(fill.at(-1)!.ts).toBe(died + 30 * 60_000);
+      // 30 minutes up, 30 minutes silent: close to 50%, not 67%.
+      await runCron();
+      const s = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(s.monitors[0].uptime.d1).toBeGreaterThan(48);
+      expect(s.monitors[0].uptime.d1).toBeLessThan(54);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("also fills in when the prober dies while the monitor was already down", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
