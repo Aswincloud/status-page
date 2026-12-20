@@ -39,7 +39,7 @@ test("API: health, auth and routing", async ({ request }) => {
 });
 
 test("static page and API share the baseline security headers", async ({ request }) => {
-  for (const path of ["/", "/app.js", "/api/health"]) {
+  for (const path of ["/", "/app.js", "/theme.js", "/api/health"]) {
     const h = (await request.get(path)).headers();
     expect(h["x-content-type-options"], path).toBe("nosniff");
     expect(h["x-frame-options"], path).toBe("DENY");
@@ -140,4 +140,79 @@ test("UI: uptime figures round down, never up to 100%", async ({ page }) => {
   await expect(cells.nth(1)).toHaveAttribute("data-tip", /· 100% up$/);
   // A flat latency series gets distinct whole-number ticks.
   await expect(page.locator("#monitors .chart-y span")).toHaveText(["19", "20", "21"]);
+});
+
+test("UI: follows the system colour scheme until the visitor picks a theme", async ({ browser }) => {
+  const context = await browser.newContext({ colorScheme: "light", baseURL: LOCAL });
+  const page = await context.newPage();
+  const html = page.locator("html");
+  await page.goto("/");
+  await expect(html).toHaveAttribute("data-theme", "light");
+  // No saved choice yet: a system change is followed live.
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(html).toHaveAttribute("data-theme", "light");
+  // The toggle is an explicit choice: it survives a reload and beats the system setting.
+  await page.locator("#theme-toggle").click();
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await page.reload();
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await context.close();
+});
+
+test("UI: on a phone, charts read on touch and tooltips stay on screen", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, baseURL: LOCAL });
+  const page = await context.newPage();
+  await page.goto("/");
+  const tip = page.locator("#tip");
+  const onScreen = async () => {
+    const box = (await tip.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(360);
+  };
+
+  // Tap the speed chart: the reading appears and stays after the finger lifts.
+  const chart = page.locator("#speed-card svg[data-chart]");
+  await chart.scrollIntoViewIfNeeded();
+  await chart.tap({ position: { x: 3, y: 40 } });
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText("Download");
+  await onScreen();
+  // A tap elsewhere dismisses it.
+  await page.locator(".speed-title").tap();
+  await expect(tip).toBeHidden();
+
+  // First and last day cells sit at the screen edges; their tooltip must not be cut off.
+  const days = page.locator("#monitors .day");
+  await days.first().scrollIntoViewIfNeeded();
+  await page.waitForTimeout(200); // scrolling dismisses tooltips; let it settle first
+  for (const cell of [days.first(), days.last()]) {
+    await cell.tap();
+    await expect(tip).toBeVisible();
+    await onScreen();
+  }
+  await context.close();
+});
+
+test("UI: a silent prober reads as 'no recent checks', and the footer age keeps counting", async ({ page }) => {
+  const monitor = {
+    id: "home-internet", name: "Home Internet", group: "internet", type: null, target: null, display: "ISP fiber",
+    up: false, stale: true, last_checked: Date.now(), last_latency_ms: null,
+    uptime: { d1: 50, d7: 90, d30: 95 }, days: [], latency: [],
+  };
+  await page.clock.install();
+  await page.route("**/api/status", (route) =>
+    route.fulfill({ json: { generated_at: Date.now(), overall: "major", monitors: [monitor], incidents: [], speed: { latest: null, series: [] } } }),
+  );
+  await page.goto("/");
+  await expect(page.locator("#monitors .pill")).toHaveText("No data");
+  await expect(page.locator("#monitors .chart-now")).toContainText("no recent checks");
+  await expect(page.locator("#monitors .chart-now")).not.toContainText("checked");
+  await expect(page.locator("#updated")).toHaveText("Updated just now");
+  await page.clock.fastForward(31_000);
+  await expect(page.locator("#updated")).toHaveText("Updated 31s ago");
 });

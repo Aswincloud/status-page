@@ -9,14 +9,33 @@
   const $ = (sel, root = document) => root.querySelector(sel);
 
   // ---- theme toggle (persisted) ----
+  // theme.js (in <head>) has already applied the saved choice or, without one,
+  // the system preference. The toggle saves an explicit choice; until then the
+  // page keeps following the system setting when it changes.
   const root = document.documentElement;
-  const saved = localStorage.getItem("theme");
-  if (saved === "light" || saved === "dark") root.setAttribute("data-theme", saved);
+  const storedTheme = () => {
+    try {
+      return localStorage.getItem("theme");
+    } catch {
+      return null; // storage blocked (private mode, strict settings)
+    }
+  };
   $("#theme-toggle").addEventListener("click", () => {
     const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
     root.setAttribute("data-theme", next);
-    localStorage.setItem("theme", next);
+    try {
+      localStorage.setItem("theme", next);
+    } catch {
+      /* not persisted; the choice still holds for this visit */
+    }
   });
+  const systemLight = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  if (systemLight && systemLight.addEventListener) {
+    systemLight.addEventListener("change", (e) => {
+      const saved = storedTheme();
+      if (saved !== "light" && saved !== "dark") root.setAttribute("data-theme", e.matches ? "light" : "dark");
+    });
+  }
 
   // ---- owner sign-in (gates the on-demand "Test now" button) ----
   // The owner signs in with Google; that session is the only thing that unlocks
@@ -456,17 +475,23 @@
 
   // ---- tooltip (shared, for day bars) ----
   const tip = $("#tip");
+  // The tooltip is centred on x (CSS translate). Near a screen edge that would
+  // push part of it off-screen, which on a phone hid half the text for the
+  // first and last days/points, so keep the whole box inside the viewport.
+  function placeTip(x, y) {
+    tip.hidden = false;
+    const half = tip.offsetWidth / 2 + 6;
+    const maxX = document.documentElement.clientWidth - half;
+    tip.style.left = (maxX < half ? x : Math.max(half, Math.min(maxX, x))) + "px";
+    tip.style.top = y + "px";
+  }
   function showTip(text, x, y) {
     tip.textContent = text;
-    tip.style.left = x + "px";
-    tip.style.top = y + "px";
-    tip.hidden = false;
+    placeTip(x, y);
   }
   function showTipHTML(html, x, y) {
     tip.innerHTML = html;
-    tip.style.left = x + "px";
-    tip.style.top = y + "px";
-    tip.hidden = false;
+    placeTip(x, y);
   }
   const hideTip = () => (tip.hidden = true);
 
@@ -488,6 +513,14 @@
     hideTip();
   }
 
+  // The cursor and tooltip are position:fixed, so they would float away from
+  // their chart on scroll; and after a touch nothing "leaves", so a tap anywhere
+  // else is what dismisses them.
+  window.addEventListener("scroll", hideChartCursor, { passive: true });
+  document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest || !e.target.closest("svg[data-chart], .day")) hideChartCursor();
+  });
+
   // Attach hover-to-read to one chart SVG.
   // cfg = { points, vb:{W,H,padT,padB,padX}, top, series:[{key,label,color,unit}] }
   function attachChartHover(svg, cfg) {
@@ -498,7 +531,9 @@
     const n = points.length;
     svg.style.cursor = "crosshair";
 
-    svg.addEventListener("mousemove", (e) => {
+    // Pointer events cover mouse, pen and touch: on a phone, touching the chart
+    // (or dragging sideways across it) reads values the same way hovering does.
+    const read = (e) => {
       const rect = svg.getBoundingClientRect();
       if (rect.width === 0) return;
       let f = (e.clientX - rect.left) / rect.width;
@@ -537,8 +572,15 @@
       for (let k = series.length; k < dotEls.length; k++) dotEls[k].hidden = true;
 
       showTipHTML(`<div class="tip-time">${fmtClock(p.ts)}</div>${rows.join("<br>")}`, px, topY != null ? topY : rect.top);
+    };
+    svg.addEventListener("pointerdown", read);
+    svg.addEventListener("pointermove", read);
+    // A mouse leaving ends the reading. A finger lifting doesn't: the value stays
+    // up until the next tap elsewhere or a scroll (see the listeners below).
+    svg.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "mouse") hideChartCursor();
     });
-    svg.addEventListener("mouseleave", hideChartCursor);
+    svg.addEventListener("pointercancel", hideChartCursor);
   }
 
   // ---- overall banner ----
@@ -910,6 +952,10 @@
     const lastLatency =
       m.last_latency_ms != null ? `<b>${Math.round(m.last_latency_ms)} ms</b>` : "—";
 
+    // While the prober is silent the newest rows are the watchdog's fill-ins,
+    // not real checks, so don't present their time as "checked just now".
+    const checkedLabel = m.stale ? "no recent checks" : `checked ${relTime(m.last_checked)}`;
+
     const latChart = latencyChart(m.latency, "c" + cardUid++);
 
     card.innerHTML = `
@@ -935,18 +981,22 @@
 
       <div class="chart-head">
         <span class="chart-title">${m.group === "internet" ? "Round-trip to home" : "Response time"}</span>
-        <span class="chart-now">${lastLatency} · <span style="color:var(--text-faint)">checked ${relTime(m.last_checked)}</span></span>
+        <span class="chart-now">${lastLatency} · <span style="color:var(--text-faint)">${checkedLabel}</span></span>
       </div>
       ${latChart.html}
     `;
 
     // wire tooltips on day cells
+    // Pointer events, so a tap on a phone shows the day as reliably as a hover
+    // does (it stays up until the next tap elsewhere or a scroll).
     card.querySelectorAll(".day").forEach((cell) => {
-      cell.addEventListener("mouseenter", (e) => {
-        const r = e.target.getBoundingClientRect();
-        showTip(e.target.dataset.tip, r.left + r.width / 2, r.top);
+      cell.addEventListener("pointerenter", () => {
+        const r = cell.getBoundingClientRect();
+        showTip(cell.dataset.tip, r.left + r.width / 2, r.top);
       });
-      cell.addEventListener("mouseleave", hideTip);
+      cell.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "mouse") hideTip();
+      });
     });
 
     // hover-to-read on the response-time chart
@@ -1018,6 +1068,13 @@
 
   // ---- main render + poll ----
   let lastGeneratedAt = null; // generated_at of the last snapshot that rendered
+  let refreshFailed = false; // did the most recent poll fail?
+  // The footer age keeps counting between polls (it used to freeze at the value
+  // from the last render, e.g. "Updated 15s ago" for a whole minute).
+  function showUpdated() {
+    if (!lastGeneratedAt) return;
+    $("#updated").textContent = `Updated ${relTime(lastGeneratedAt)}${refreshFailed ? " · refresh failed" : ""}`;
+  }
   async function tick() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
@@ -1025,6 +1082,10 @@
       const data = await res.json();
 
       renderOverall(data);
+      // The cards are rebuilt below. A tooltip or chart cursor belonging to an
+      // element that is about to go would never get its "leave" event and stay
+      // stuck on screen.
+      hideChartCursor();
 
       const mon = $("#monitors");
       mon.removeAttribute("aria-busy");
@@ -1047,12 +1108,14 @@
       renderSpeed(data.speed);
       renderIncidents(data.incidents);
       lastGeneratedAt = data.generated_at;
-      $("#updated").textContent = "Updated " + relTime(data.generated_at);
+      refreshFailed = false;
+      showUpdated();
     } catch (err) {
       $("#overall-sub").textContent = "Couldn't reach the status API — retrying…";
       if (lastGeneratedAt) {
         // Keep the age honest: what's on screen is the last good snapshot.
-        $("#updated").textContent = `Updated ${relTime(lastGeneratedAt)} · refresh failed`;
+        refreshFailed = true;
+        showUpdated();
       } else {
         // Nothing ever loaded: don't leave "Loading status…" up forever.
         $("#overall-title").textContent = "Status unavailable";
@@ -1067,6 +1130,7 @@
   refreshCanTest(); // decide whether to show the Test button (home / session / token)
   tick();
   setInterval(tick, REFRESH_MS);
+  setInterval(showUpdated, 10_000);
   setInterval(refreshCanTest, 60_000); // re-check (IP can change; session can expire)
   // refresh immediately when the tab regains focus
   document.addEventListener("visibilitychange", () => {
