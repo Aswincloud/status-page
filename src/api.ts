@@ -427,7 +427,7 @@ function bearer(req: Request): string {
 }
 
 // Decide whether a request is allowed to trigger an action. Two ways in:
-//   1. signed Google session cookie (owner)  — the normal path (sign-in button)
+//   1. signed session cookie (owner)         — the normal path (sign-in button)
 //   2. legacy CONTROL_TOKEN bearer           — server-side fallback (curl/cron)
 async function authorize(
   req: Request,
@@ -507,7 +507,7 @@ export async function handleAgentWs(req: Request, env: Env): Promise<Response> {
   return agentLink(env).fetch("https://do/connect", req);
 }
 
-// GET /api/status — public snapshot the page polls. Cached ~15s at the edge.
+// GET /api/status — public snapshot the page polls. Cached 120s at the edge.
 export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const cache = caches.default;
   const cacheKey = new Request(new URL("/api/status", req.url).toString(), { method: "GET" });
