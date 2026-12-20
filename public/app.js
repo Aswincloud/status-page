@@ -227,7 +227,7 @@
             showMsg("Check your inbox to confirm your subscription. 📬", "ok");
           }
         } else if (res.status === 429) {
-          showMsg("Too many sign-ups right now — try again in a minute.", "err");
+          showMsg("Too many sign-ups right now — please try again later.", "err");
         } else if (res.status === 503) {
           showMsg("Email alerts aren't available right now.", "err");
         } else {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { CONFIRM_RESEND_GAP_MS } from "../src/api";
-import { PENDING_SUBSCRIBER_TTL_MS, setControl } from "../src/db";
+import { CONFIRM_DAILY_MAX, CONFIRM_RESEND_GAP_MS } from "../src/api";
+import { PENDING_SUBSCRIBER_TTL_MS, bumpDailyCounter, getControl, setControl } from "../src/db";
 import { call, db, net, OWNER, rows, runCron, sessionCookie, testEnv } from "./helpers";
 
 const subscribe = (email: unknown, headers: Record<string, string> = {}, e = testEnv()) =>
@@ -127,6 +127,49 @@ describe("POST /api/subscribe", () => {
     const r = await subscribe("u5@example.test");
     expect(r.status).toBe(429);
     expect(mails()).toHaveLength(5);
+  });
+
+  it.each(["eve<alice@example.test>", "alice@example.test,bob@example.test", '"x"alice@example.test', "a(c)@example.test", "group:alice@example.test;", "a\\b@example.test", "a\u0000@example.test", "a\u00a0@example.test"])(
+    "rejects %j: address-header syntax is not an address",
+    async (email) => {
+      expect((await subscribe(email)).status).toBe(400);
+      expect(mails()).toEqual([]);
+    },
+  );
+
+  it("caps confirmation emails per day across all addresses", async () => {
+    const DAY = 86_400_000;
+    const t0 = 20_000 * DAY + 1000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // Spread out so the per-minute limit never triggers.
+      for (let i = 0; i < CONFIRM_DAILY_MAX; i++) {
+        vi.setSystemTime(t0 + i * 61_000);
+        expect((await subscribe(`u${i}@example.test`)).status).toBe(200);
+      }
+      vi.setSystemTime(t0 + CONFIRM_DAILY_MAX * 61_000);
+      expect((await subscribe("late@example.test")).status).toBe(429);
+      expect(mails()).toHaveLength(CONFIRM_DAILY_MAX);
+      expect((await subs()).some((s) => s.email === "late@example.test")).toBe(false);
+      // The signed-in owner's own address needs no confirmation email and still works.
+      expect((await subscribe(OWNER, { cookie: await sessionCookie() })).status).toBe(200);
+      // A new UTC day starts a new count.
+      vi.setSystemTime(t0 + DAY);
+      expect((await subscribe("late@example.test")).status).toBe(200);
+      expect(await getControl(db(), "confirm_mails")).toBe("20001:1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the daily counter counts up within a day and restarts on the next", async () => {
+    const DAY = 86_400_000;
+    expect(await bumpDailyCounter(db(), "k", 5 * DAY)).toBe(1);
+    expect(await bumpDailyCounter(db(), "k", 5 * DAY + 1)).toBe(2);
+    expect(await Promise.all([1, 2, 3].map(() => bumpDailyCounter(db(), "k", 5 * DAY + 2)))).toEqual([3, 4, 5]);
+    expect(await bumpDailyCounter(db(), "k", 6 * DAY)).toBe(1);
+    expect(await bumpDailyCounter(db(), "k", 15 * DAY)).toBe(1); // day 15 vs a stored "6:…": prefix must match whole
+    expect(await bumpDailyCounter(db(), "k", 1 * DAY)).toBe(1); // "1" is a prefix of "15"
   });
 
   it("the signed-in owner subscribing their own email skips opt-in", async () => {

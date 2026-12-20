@@ -8,6 +8,7 @@ import {
   MonitorRow,
   proberSilent,
   activateSubscriber,
+  bumpDailyCounter,
   confirmSubscriber,
   countPendingSince,
   getControl,
@@ -197,14 +198,23 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
 
 // ---- low-speed email subscriptions (public, double opt-in) -------------------
 
-// Shape check for an address: something@domain.tld, no whitespace, one "@".
-// Plain string operations in linear time (the previous regex could backtrack
-// polynomially on crafted input).
+// Shape check for an address: something@domain.tld, one "@", and none of the
+// characters that mean something else in an address header. Plain string
+// operations in linear time (the previous regex could backtrack polynomially on
+// crafted input).
 const MAX_EMAIL_LEN = 254;
+// Whitespace and control characters, plus the RFC 5322 "specials" that build
+// display names, groups and lists ("name<addr>", "a,b"). Mail providers parse
+// those forms, so accepting them would let one mailbox be written many ways,
+// each counted as a different subscriber.
+const EMAIL_FORBIDDEN = '<>()[],;:"\\';
 function looksLikeEmail(v: string): boolean {
   if (v.length === 0 || v.length > MAX_EMAIL_LEN) return false;
   for (let i = 0; i < v.length; i++) {
-    if (v[i].trim() === "") return false; // any whitespace character
+    const code = v.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false; // control characters and space
+    if (v[i].trim() === "") return false; // any other whitespace character
+    if (EMAIL_FORBIDDEN.includes(v[i])) return false;
   }
   const at = v.indexOf("@");
   if (at <= 0 || at !== v.lastIndexOf("@")) return false;
@@ -219,6 +229,10 @@ const SUBSCRIBE_MAX_PER_WINDOW = 5; // max new pending subscribes per window (an
 // for one (not yet confirmed) address re-sent the email every time, so the form
 // could be used to flood someone else's inbox within the global limit above.
 export const CONFIRM_RESEND_GAP_MS = 5 * 60_000;
+// Ceiling on confirmation emails per UTC day, across all addresses. The sign-up
+// form is public and shares its email account (and that account's sending
+// quota) with the outage alerts, so it must not be able to use the quota up.
+export const CONFIRM_DAILY_MAX = 40;
 
 const randToken = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -318,6 +332,9 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
   // Rate-limit new pending subscribes (protects the Resend quota from abuse).
   const recent = await countPendingSince(env.DB, now - SUBSCRIBE_WINDOW_MS);
   if (recent >= SUBSCRIBE_MAX_PER_WINDOW) {
+    return json({ error: "rate_limited" }, { status: 429 });
+  }
+  if ((await bumpDailyCounter(env.DB, "confirm_mails", now)) > CONFIRM_DAILY_MAX) {
     return json({ error: "rate_limited" }, { status: 429 });
   }
 

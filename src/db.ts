@@ -293,6 +293,26 @@ export async function setControl(db: D1Database, key: string, value: string): Pr
     .run();
 }
 
+// Add one to a per-UTC-day counter and return the new count. The value is
+// stored as "<day>:<count>" under a single key, and the bump is one statement,
+// so concurrent requests can't both read the same count.
+export async function bumpDailyCounter(db: D1Database, key: string, now: number): Promise<number> {
+  const day = String(Math.floor(now / DAY_MS));
+  const row = await db
+    .prepare(
+      `INSERT INTO control (k, v) VALUES (?1, ?2 || ':1')
+       ON CONFLICT(k) DO UPDATE SET v = CASE
+         WHEN substr(v, 1, length(?2) + 1) = ?2 || ':'
+           THEN ?2 || ':' || (CAST(substr(v, length(?2) + 2) AS INTEGER) + 1)
+         ELSE ?2 || ':1'
+       END
+       RETURNING v`,
+    )
+    .bind(key, day)
+    .first<{ v: string }>();
+  return Number(row?.v.slice(day.length + 1)) || 1;
+}
+
 // ---- subscribers (low-speed email alerts; double opt-in) ----
 
 export interface SubscriberRow {
