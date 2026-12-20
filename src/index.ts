@@ -179,6 +179,9 @@ const WATCHDOG_MIN_GAP_MS = 45_000;
 //                      bar are computed from check counts, so without these rows
 //                      a three-hour silence weighed the same as a single failed
 //                      check while the page and the incident both said "down".
+//                      (An approximation: the prober checks every 30s by
+//                      default, so a silent minute still weighs about half as
+//                      much as a probed one.)
 async function watchdog(env: Env, m: MonitorRow, now: number): Promise<void> {
   const last = await latestCheck(env.DB, m.id);
   if (!last || !proberSilent(last, now)) return;
