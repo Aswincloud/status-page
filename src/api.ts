@@ -4,8 +4,10 @@ import {
   Env,
   IncomingCheck,
   IncomingSpeedtest,
+  LatestCheck,
   MonitorGroup,
   MonitorRow,
+  monitorRetired,
   proberSilent,
   activateSubscriber,
   bumpDailyCounter,
@@ -71,15 +73,22 @@ export async function applyCheck(
 
   const wasUp = prev ? prev.up === 1 : true; // assume up before first data point
   const isService = monitor.grp !== "internet";
-  if (wasUp && !up) {
-    // up → down: open an incident (guard against duplicates).
+  if (!up) {
     const existing = await openIncident(env.DB, monitor.id);
     if (!existing) {
+      // up → down: open an incident. Also covers "already down, but no incident
+      // is open": a monitor that was retired while down (its incident closed by
+      // the watchdog) and is now being reported again, still down.
       const silent = isService && (await internetDown(env.DB));
       await startIncident(env.DB, monitor.id, ts, silent);
       if (!silent) await notify(env, monitor, { kind: "down", since: ts });
+    } else if (!wasUp && isService && existing.silent && !(await internetDown(env.DB))) {
+      // still down: it was silenced by an internet outage that has since ended,
+      // so the service is genuinely broken on its own — alert now.
+      await markIncidentLoud(env.DB, existing.id);
+      await notify(env, monitor, { kind: "down", since: existing.started_at });
     }
-  } else if (!wasUp && up) {
+  } else if (!wasUp) {
     // down → up: resolve the open incident.
     const existing = await openIncident(env.DB, monitor.id);
     if (existing) {
@@ -91,14 +100,6 @@ export async function applyCheck(
           durationMs: ts - existing.started_at,
         });
       }
-    }
-  } else if (!up && isService) {
-    // still down: if it was silenced by an internet outage that has since ended,
-    // the service is genuinely broken on its own — alert now.
-    const existing = await openIncident(env.DB, monitor.id);
-    if (existing?.silent && !(await internetDown(env.DB))) {
-      await markIncidentLoud(env.DB, existing.id);
-      await notify(env, monitor, { kind: "down", since: existing.started_at });
     }
   }
 }
@@ -517,9 +518,15 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
   const now = Date.now();
   const monitors = await listMonitors(env.DB);
 
+  const lasts = new Map<string, LatestCheck | null>();
+  for (const m of monitors) lasts.set(m.id, await latestCheck(env.DB, m.id));
+  const proberAlive = monitors.some((m) => !proberSilent(lasts.get(m.id) ?? null, now));
+
   const out = [];
   for (const m of monitors) {
-    const last = await latestCheck(env.DB, m.id);
+    const last = lasts.get(m.id) ?? null;
+    // Removed from the prober's config: not listed, and not part of the headline.
+    if (monitorRetired(last, now, proberAlive)) continue;
     // Stale = the prober has gone quiet (nothing recent, or only the cron
     // watchdog's fill-in rows since).
     const stale = proberSilent(last, now);

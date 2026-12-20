@@ -62,8 +62,14 @@ export const STALE_MS = 120_000; // 2 minutes
 // While the prober stays silent the cron watchdog keeps recording one "down"
 // check a minute, so uptime figures count the whole gap (see watchdog() in
 // index.ts). It stops this long after the outage began: a monitor that was
-// removed from the prober's config must not collect rows forever.
+// removed from the prober's config must not collect rows forever. If the prober
+// is alive at that point, the monitor's incident is closed too (it is retired).
 export const WATCHDOG_FILL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+// A monitor the prober no longer reports, while the prober itself is alive and
+// reporting others, has been removed from its config (or renamed). Once the
+// watchdog has stopped recording for it, /api/status leaves it out after this
+// long. Nothing is deleted, and it is back the moment it is reported again.
+export const RETIRED_HIDE_MS = 60 * 60 * 1000; // 1 hour after the last recorded row
 // How long raw checks are retained.
 export const RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 // How many UTC days of aggregated history daily_stats keeps (drives the bar).
@@ -139,6 +145,14 @@ export async function latestCheck(db: D1Database, monitorId: string): Promise<La
 // watchdog (which only writes while the prober is silent).
 export function proberSilent(last: LatestCheck | null, now: number): boolean {
   return !last || last.source === "watchdog" || now - last.ts > STALE_MS;
+}
+
+// Is this monitor retired, i.e. gone from the prober's config? Only ever true
+// while the prober is alive (reporting some other monitor): if every monitor is
+// silent the prober is dead, and that must stay visible however long it lasts.
+export function monitorRetired(last: LatestCheck | null, now: number, proberAlive: boolean): boolean {
+  if (!proberAlive || !proberSilent(last, now)) return false;
+  return !last || now - last.ts > RETIRED_HIDE_MS;
 }
 
 // The currently-open incident for a monitor, if any.

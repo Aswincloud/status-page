@@ -261,7 +261,11 @@ Edit `prober/config.json`, then `docker compose restart`. The new card appears a
 > would ignore, and a monitor whose check errors is reported down without affecting the others.
 > `ping`/`tcp` to LAN addresses require the prober to have a network route to them.
 > `group` defaults to `service`; `display` (optional) replaces `type · target` on the page.
-> To delete a monitor's history immediately:
+> **Removing a monitor:** delete it from `config.json` and restart. It shows as down (and
+> alerts once) because the Worker can't tell "removed" from "broken" straight away; after
+> 7 days of silence, while the prober keeps reporting the others, its incident is closed
+> and it drops off the page. Its history stays in D1 and it returns if reported again.
+> To delete a monitor and its history immediately:
 > `npx wrangler d1 execute status-db --remote --command "DELETE FROM monitors WHERE id='jellyfin'; DELETE FROM checks WHERE monitor_id='jellyfin';"`
 
 ---
