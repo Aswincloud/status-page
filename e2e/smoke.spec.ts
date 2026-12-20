@@ -69,6 +69,15 @@ test("API: /api/status aggregates the ingested checks", async ({ request }) => {
   expect(s.speed.latest).toMatchObject({ down: 321, up: 298 });
 });
 
+test("API: the incident feed is Atom and lists the open incident", async ({ request }) => {
+  const r = await request.get("/api/feed.xml");
+  expect(r.status()).toBe(200);
+  expect(r.headers()["content-type"]).toBe("application/atom+xml; charset=utf-8");
+  const body = await r.text();
+  expect(body).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');
+  expect(body).toContain("<title>Broken Service is down</title>");
+});
+
 test("UI: renders the banner, monitors, incidents and speed with no outside requests", async ({ page, context }) => {
   const outside: string[] = [];
   await context.route("**/*", (route) => {
@@ -93,6 +102,8 @@ test("UI: renders the banner, monitors, incidents and speed with no outside requ
   await expect(page.locator("#speed")).toBeVisible();
   await expect(page.locator("#updated")).toContainText("Updated");
   await expect(page.locator(".site-foot")).toContainText("auto-refreshes every minute");
+  await expect(page.locator('.site-foot a[href="/api/feed.xml"]')).toHaveText("Incident feed");
+  await expect(page.locator('link[rel="alternate"][type="application/atom+xml"]')).toHaveAttribute("href", "/api/feed.xml");
 
   // The tab reflects the state: headline in the title, amber dot as the favicon.
   await expect(page).toHaveTitle("Internet up · service issue — aswincloud status");

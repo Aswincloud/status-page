@@ -84,6 +84,7 @@ straight away (one connection per cycle). Only a possible flip triggers the 5-sa
 - **Internet speed graph** — real download/upload Mbps over time (current · avg · peak),
   measured **at home** by a separate speed agent so it reflects your actual connection
 - **Incident timeline** — ongoing + resolved, with durations
+- **Incident feed** — the same incidents as Atom at `/api/feed.xml`, for feed readers
 - **On-demand "Test now"** — owner-only button triggers a speed test instantly over a
   WebSocket push; gated by owner sign-in (`OWNER_EMAIL` allow-list)
 - **Alerts** on every down/recovery — **Email (Resend)**, **Slack**, and **Telegram**, each independent
@@ -105,6 +106,7 @@ src/
   api.ts           /api/ingest (auth) + /api/status (edge-cached JSON)
   db.ts            D1 helpers + Env types + tunables (STALE_MS, RETENTION_MS)
   stats.ts         uptime %, 90-day buckets, latency series, incidents
+  feed.ts          /api/feed.xml — recent incidents as an Atom feed (edge-cached)
   alerts.ts        email / Slack / Telegram — each activates only when its secrets exist
   auth.ts          sign-in through the central OAuth broker + signed session cookie
   agent-link.ts    Durable Object holding the speed agent's WebSocket (on-demand push)

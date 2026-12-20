@@ -180,7 +180,7 @@ export async function liveSpeedThreshold(env: Env): Promise<number> {
   return speedThreshold(env);
 }
 
-function publicOrigin(env: Env): string {
+export function publicOrigin(env: Env): string {
   return (env.PUBLIC_ORIGIN || "https://status.aswincloud.com").replace(/\/$/, "");
 }
 

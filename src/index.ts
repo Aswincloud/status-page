@@ -36,6 +36,7 @@ import {
   handleSubscribeConfirm,
   handleUnsubscribe,
 } from "./api";
+import { handleFeed } from "./feed";
 import { handleCallback, handleLogin, handleLogout, handleProviders } from "./auth";
 
 export { AgentLink } from "./agent-link";
@@ -70,6 +71,9 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (p === "/api/request-test" && req.method === "POST") return handleRequestTest(req, env);
   // HEAD is what many uptime checkers and `curl -I` send; the runtime drops the body.
   if (p === "/api/status" && (req.method === "GET" || req.method === "HEAD")) return handleStatus(req, env, ctx);
+
+  // Recent incidents as an Atom feed (public, edge-cached like /api/status).
+  if (p === "/api/feed.xml" && (req.method === "GET" || req.method === "HEAD")) return handleFeed(req, env, ctx);
 
   // Low-speed email subscriptions (public; double opt-in)
   if (p === "/api/subscribe" && req.method === "POST") return handleSubscribe(req, env);
