@@ -237,10 +237,11 @@ describe("cron watchdog", () => {
       await ingest([service(true)]);
       vi.setSystemTime(1_000_000 + STALE_MS + 1);
       await runCron(); // opens the incident
-      vi.setSystemTime(1_000_000 + STALE_MS + 1 + WATCHDOG_FILL_MS - 1);
+      // The window is measured from the last check the prober sent.
+      vi.setSystemTime(1_000_000 + WATCHDOG_FILL_MS - 1);
       await runCron();
       expect(await rows("SELECT id FROM checks")).toHaveLength(3);
-      vi.setSystemTime(1_000_000 + STALE_MS + 1 + WATCHDOG_FILL_MS + 60_000);
+      vi.setSystemTime(1_000_000 + WATCHDOG_FILL_MS + 60_000);
       await runCron();
       await runCron();
       expect(await rows("SELECT id FROM checks")).toHaveLength(3);
@@ -403,6 +404,78 @@ describe("monitors removed from the prober's config", () => {
       await ingest([line2, service(false)]);
       expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
       expect((await incidents()).at(-1)).toMatchObject({ monitor_id: "torrent", silent: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stays hidden while the prober itself is briefly quiet", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const opened = await dropOldService(1_000_000);
+      const retiredAt = opened + WATCHDOG_FILL_MS + 60_000;
+      vi.setSystemTime(retiredAt);
+      await ingest([internet(true)]);
+      await runCron();
+      // An hour and a bit later the prober has been quiet for a few minutes.
+      vi.setSystemTime(retiredAt + RETIRED_HIDE_MS + 10 * 60_000);
+      await runCron();
+      const s = await status();
+      expect(s.monitors.map((m) => [m.id, m.up])).toEqual([["home-internet", false]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a long real outage is not retired just because the prober paused", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // The service has been down, and reported down, for eight days.
+      const t0 = 1_000_000;
+      vi.setSystemTime(t0);
+      await ingest([internet(true), service(false)]);
+      const later = t0 + WATCHDOG_FILL_MS + 86_400_000;
+      vi.setSystemTime(later);
+      await ingest([internet(true), service(false)]);
+      // The prober pauses for three minutes; only the internet line has reported again so far.
+      vi.setSystemTime(later + 3 * 60_000);
+      await ingest([internet(true)]);
+      await runCron();
+      const inc = await incidents();
+      expect(inc).toHaveLength(1);
+      expect(inc[0]).toMatchObject({ monitor_id: "torrent", started_at: t0, resolved_at: null });
+      // The pause is recorded as downtime, measured from the prober's last check.
+      expect(await rows("SELECT id FROM checks WHERE source = 'watchdog'")).toHaveLength(1);
+      expect(ids(await status())).toEqual(["home-internet", "torrent"]);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the watchdog acts on the newest check, not on an earlier snapshot", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([internet(true), service(true)]);
+      const tick = 1_000_000 + STALE_MS + 1;
+      vi.setSystemTime(tick);
+      // While the cron is busy alerting for the internet line, a late heartbeat lands.
+      let landed = false;
+      net.overrides.push(async (c) => {
+        if (!landed && new URL(c.url).host === "slack.com") {
+          landed = true;
+          await db()
+            .prepare("INSERT INTO checks (monitor_id, ts, up, latency_ms, source) VALUES ('torrent', ?, 1, 80, 'prober')")
+            .bind(tick)
+            .run();
+        }
+        return undefined;
+      });
+      await runCron();
+      expect(landed).toBe(true);
+      expect((await incidents()).map((i) => i.monitor_id)).toEqual(["home-internet"]);
+      expect(await rows("SELECT id FROM checks WHERE monitor_id = 'torrent' AND source = 'watchdog'")).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

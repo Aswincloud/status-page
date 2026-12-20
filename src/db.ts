@@ -117,7 +117,8 @@ export async function insertCheck(
 
 // How many checks a minute the prober was sending for this monitor in the
 // `windowMs` before `before`. Used by the watchdog to record a silence at the
-// prober's own rate. An index range read of a few dozen rows.
+// prober's own rate. An index range read of a few dozen rows. `before` is the
+// time of the last prober check and is included.
 export async function proberChecksPerMinute(
   db: D1Database,
   monitorId: string,
@@ -125,7 +126,7 @@ export async function proberChecksPerMinute(
   windowMs = 10 * 60_000,
 ): Promise<number> {
   const row = await db
-    .prepare(`SELECT COUNT(*) AS n FROM checks WHERE monitor_id = ? AND ts >= ? AND ts < ? AND source = 'prober'`)
+    .prepare(`SELECT COUNT(*) AS n FROM checks WHERE monitor_id = ? AND ts > ? AND ts <= ? AND source = 'prober'`)
     .bind(monitorId, before - windowMs, before)
     .first<{ n: number }>();
   return ((row?.n ?? 0) * 60_000) / windowMs;
@@ -171,12 +172,20 @@ export function proberSilent(last: LatestCheck | null, now: number): boolean {
   return !last || last.source === "watchdog" || now - last.ts > STALE_MS;
 }
 
-// Is this monitor retired, i.e. gone from the prober's config? Only ever true
-// while the prober is alive (reporting some other monitor): if every monitor is
-// silent the prober is dead, and that must stay visible however long it lasts.
-export function monitorRetired(last: LatestCheck | null, now: number, proberAlive: boolean): boolean {
-  if (!proberAlive || !proberSilent(last, now)) return false;
-  return !last || now - last.ts > RETIRED_HIDE_MS;
+// Is this monitor retired, i.e. gone from the prober's config? The watchdog
+// retires a monitor by closing its incident (only while the prober is alive and
+// reporting others); after that it records nothing more, so the newest row ages.
+// A monitor that is merely down because the whole prober died keeps its open
+// incident and is never hidden, however long that lasts. One that has no checks
+// at all is hidden only while the prober is reporting other monitors.
+export function monitorRetired(
+  last: LatestCheck | null,
+  now: number,
+  proberAlive: boolean,
+  hasOpenIncident: boolean,
+): boolean {
+  if (hasOpenIncident || !proberSilent(last, now)) return false;
+  return last ? now - last.ts > RETIRED_HIDE_MS : proberAlive;
 }
 
 // The currently-open incident for a monitor, if any.

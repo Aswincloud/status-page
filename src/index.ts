@@ -4,19 +4,20 @@
 
 import {
   Env,
-  LatestCheck,
   MonitorRow,
   RETENTION_MS,
   rollupDaily,
   pruneOldDailyStats,
   WATCHDOG_FILL_MS,
   insertWatchdogFill,
+  getControl,
   listMonitors,
   latestCheck,
   openIncident,
   proberChecksPerMinute,
   proberSilent,
   resolveIncident,
+  setControl,
   pruneOldChecks,
   pruneOldSpeedtests,
   prunePendingSubscribers,
@@ -155,16 +156,20 @@ export default {
     await step("list monitors", async () => {
       monitors = await listMonitors(env.DB);
     });
-    // Newest check per monitor, read up front: whether the prober is alive at
-    // all (reporting anything) decides how a silent monitor is treated.
-    const lasts = new Map<string, LatestCheck | null>();
-    await step("latest checks", async () => {
-      for (const m of monitors) lasts.set(m.id, await latestCheck(env.DB, m.id));
+    // Is the prober alive at all (reporting anything)? That decides how a
+    // monitor that has been silent for a long time is treated, so it is worked
+    // out before the per-monitor pass.
+    let proberAlive = false;
+    await step("prober liveness", async () => {
+      for (const m of monitors) {
+        if (!proberSilent(await latestCheck(env.DB, m.id), now)) {
+          proberAlive = true;
+          break;
+        }
+      }
     });
-    const proberAlive = monitors.some((m) => lasts.has(m.id) && !proberSilent(lasts.get(m.id) ?? null, now));
     for (const m of monitors) {
-      if (!lasts.has(m.id)) continue; // its read failed; try again next minute
-      await step(`watchdog ${m.id}`, () => watchdog(env, m, lasts.get(m.id) ?? null, now, proberAlive));
+      await step(`watchdog ${m.id}`, () => watchdog(env, m, now, proberAlive));
     }
 
     // Fold the last minute of checks into daily_stats before pruning, so the
@@ -196,34 +201,40 @@ const WATCHDOG_MAX_ROWS_PER_TICK = 6;
 //                      bar are computed from check counts, so without these rows
 //                      a three-hour silence weighed the same as a single failed
 //                      check while the page and the incident both said "down".
-async function watchdog(
-  env: Env,
-  m: MonitorRow,
-  last: LatestCheck | null,
-  now: number,
-  proberAlive: boolean,
-): Promise<void> {
+async function watchdog(env: Env, m: MonitorRow, now: number, proberAlive: boolean): Promise<void> {
+  // Read here, right before acting, not from an earlier snapshot: alerts sent
+  // for other monitors can take seconds, and a heartbeat may have landed since.
+  const last = await latestCheck(env.DB, m.id);
   if (!last || !proberSilent(last, now)) return;
+
+  // When this silence began = the time of the last check the prober sent.
+  // Remembered on the first tick of a silence (the newest row is still the
+  // prober's); later ticks only see the watchdog's own rows.
+  const sinceKey = `silent_since:${m.id}`;
+  if (last.source !== "watchdog") await setControl(env.DB, sinceKey, String(last.ts));
+
   if (last.up === 1) {
     await applyCheck(env, m, false, null, now, "watchdog");
     return;
   }
   if (now - last.ts < WATCHDOG_MIN_GAP_MS) return;
   const incident = await openIncident(env.DB, m.id);
-  if (!incident) return;
-  if (now - incident.started_at <= WATCHDOG_FILL_MS) {
+  if (!incident) return; // retired earlier: nothing more to record
+  // (No stored value: a silence that began before this code was deployed.)
+  const silentSince = Number(await getControl(env.DB, sinceKey)) || incident.started_at;
+  if (now - silentSince <= WATCHDOG_FILL_MS) {
     // As many rows as the prober would have sent this minute (two at the default
     // 30s interval), so silent time weighs the same as probed time. The rate is
-    // read from the ten minutes before the outage began.
-    const rate = await proberChecksPerMinute(env.DB, m.id, incident.started_at);
+    // read from the ten minutes before the prober went quiet.
+    const rate = await proberChecksPerMinute(env.DB, m.id, silentSince);
     const count = Math.min(WATCHDOG_MAX_ROWS_PER_TICK, Math.max(1, Math.round(rate)));
     await insertWatchdogFill(env.DB, m.id, now, count);
     return;
   }
-  // Silent for the whole fill window while the prober reports other monitors:
-  // this one was removed from the prober's config (or renamed). Close its
-  // incident quietly. Left open it would sit on the page as "ongoing" for good,
-  // and an open incident on a removed *internet* monitor would keep every
+  // Not reported for the whole fill window while the prober reports other
+  // monitors: this one was removed from the prober's config (or renamed). Close
+  // its incident quietly. Left open it would sit on the page as "ongoing" for
+  // good, and an open incident on a removed *internet* monitor would keep every
   // service outage classed as "during an internet outage", i.e. never alerted.
   // /api/status stops listing the monitor shortly after (monitorRetired).
   if (proberAlive) await resolveIncident(env.DB, incident.id, now);

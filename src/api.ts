@@ -526,7 +526,9 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
   for (const m of monitors) {
     const last = lasts.get(m.id) ?? null;
     // Removed from the prober's config: not listed, and not part of the headline.
-    if (monitorRetired(last, now, proberAlive)) continue;
+    // (Only a monitor with no recent row can be retired, so the incident lookup
+    // is skipped for every monitor that is reporting normally.)
+    if (monitorRetired(last, now, proberAlive, false) && !(await openIncident(env.DB, m.id))) continue;
     // Stale = the prober has gone quiet (nothing recent, or only the cron
     // watchdog's fill-in rows since).
     const stale = proberSilent(last, now);
