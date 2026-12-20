@@ -12,6 +12,12 @@ import {
   setControl,
 } from "./db";
 
+// Upper bound for one call to an alert provider. Alerts are sent while the
+// prober's ingest request (or the cron) is still running, so a provider that
+// accepts the connection and never answers must not hold that up indefinitely.
+const SEND_TIMEOUT_MS = 8_000;
+const sendTimeout = () => AbortSignal.timeout(SEND_TIMEOUT_MS);
+
 export interface AlertEvent {
   kind: "down" | "recovered";
   since: number; // unix ms the incident started
@@ -56,6 +62,7 @@ async function sendSlack(env: Env, monitor: MonitorRow, line: string, ev: AlertE
   try {
     const res = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
+      signal: sendTimeout(),
       headers: {
         authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
         "content-type": "application/json; charset=utf-8",
@@ -111,6 +118,7 @@ async function sendEmail(
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: sendTimeout(),
       headers: {
         authorization: `Bearer ${env.RESEND_API_KEY}`,
         "content-type": "application/json",
@@ -133,11 +141,14 @@ async function sendEmail(
 async function sendTelegram(env: Env, emoji: string, line: string): Promise<void> {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
   try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST",
+      signal: sendTimeout(),
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: `${emoji} ${line}` }),
     });
+    // Status only: the URL contains the bot token, so never log the request.
+    if (!res.ok) console.error("telegram send failed", res.status);
   } catch (err) {
     console.error("telegram send failed", err);
   }
@@ -174,13 +185,32 @@ function publicOrigin(env: Env): string {
 }
 
 // Low-overhead Resend send helper (subject + html + text + a single recipient).
-async function resendSend(env: Env, to: string, subject: string, html: string, text: string): Promise<boolean> {
+// `unsubUrl` adds the List-Unsubscribe headers, so mail clients show their own
+// "Unsubscribe" control (one-click POST, RFC 8058) next to the sender.
+async function resendSend(
+  env: Env,
+  to: string,
+  subject: string,
+  html: string,
+  text: string,
+  unsubUrl?: string,
+): Promise<boolean> {
   if (!env.RESEND_API_KEY || !env.ALERT_FROM) return false;
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: sendTimeout(),
       headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.ALERT_FROM, to: [to], subject, html, text }),
+      body: JSON.stringify({
+        from: env.ALERT_FROM,
+        to: [to],
+        subject,
+        html,
+        text,
+        ...(unsubUrl
+          ? { headers: { "List-Unsubscribe": `<${unsubUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } }
+          : {}),
+      }),
     });
     if (!res.ok) {
       console.error("resend send failed", res.status, await res.text());
@@ -217,14 +247,16 @@ export async function sendConfirmEmail(env: Env, email: string, confirmToken: st
 // Sent after a successful confirm.
 export async function sendWelcomeEmail(env: Env, email: string, unsubToken: string): Promise<boolean> {
   const unsub = `${publicOrigin(env)}/api/subscribe/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+  // The live threshold (owner-editable at runtime), not just the env default.
+  const threshold = await liveSpeedThreshold(env);
   const subject = "You're subscribed to aswincloud status alerts";
   const html = emailShell(`
       <strong style="font-size:17px">Subscription confirmed ✓</strong>
-      <p style="margin:12px 0 18px;font-size:14px;color:#5d6470">You'll get an email if the home internet speed drops below ${speedThreshold(env)} Mbps. We keep it quiet — at most one alert every few hours.</p>
+      <p style="margin:12px 0 18px;font-size:14px;color:#5d6470">You'll get an email if the home internet speed drops below ${threshold} Mbps. We keep it quiet — at most one alert every few hours.</p>
       <a href="${publicOrigin(env)}" style="display:inline-block;background:#14151a;color:#fff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px">View status page →</a>
       <p style="margin:16px 0 0;font-size:11px;color:#9aa0ab">Don't want these? <a href="${unsub}" style="color:#9aa0ab">Unsubscribe</a>.</p>`);
-  const text = `You're subscribed to aswincloud low-speed alerts (below ${speedThreshold(env)} Mbps).\n\nUnsubscribe: ${unsub}`;
-  return resendSend(env, email, subject, html, text);
+  const text = `You're subscribed to aswincloud low-speed alerts (below ${threshold} Mbps).\n\nUnsubscribe: ${unsub}`;
+  return resendSend(env, email, subject, html, text, unsub);
 }
 
 // Called on each new speed sample. If down OR up is below the threshold, email
@@ -261,7 +293,7 @@ export async function notifyLowSpeed(env: Env, downMbps: number, upMbps: number,
       <a href="${origin}" style="display:inline-block;background:#14151a;color:#fff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px">View status page →</a>
       <p style="margin:16px 0 0;font-size:11px;color:#9aa0ab"><a href="${unsub}" style="color:#9aa0ab">Unsubscribe</a></p>`);
     const text = `Home internet is slow. ${detail}\n\nView: ${origin}\nUnsubscribe: ${unsub}`;
-    const ok = await resendSend(env, s.email, subject, html, text);
+    const ok = await resendSend(env, s.email, subject, html, text, unsub);
     if (ok) await markSubscriberAlerted(env.DB, s.id, ts);
   }
 }

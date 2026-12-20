@@ -11,7 +11,9 @@ import {
   confirmSubscriber,
   countPendingSince,
   getControl,
+  getSubscriberByConfirmToken,
   getSubscriberByEmail,
+  getSubscriberByUnsubToken,
   insertCheck,
   internetDown,
   markIncidentLoud,
@@ -100,6 +102,18 @@ export async function applyCheck(
   }
 }
 
+// Input limits for the authenticated ingest endpoints. Generous for real
+// monitors, small enough that a buggy or compromised agent can't bloat D1 or the
+// public /api/status payload.
+const MAX_ID_LEN = 64;
+const MAX_TEXT_LEN = 255;
+const MAX_REASONABLE = 1e7; // upper bound for a latency (ms) or a speed (Mbps)
+
+const validText = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+// JSON can carry 1e999 (→ Infinity) and negatives; neither is a measurement.
+const validNumber = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= MAX_REASONABLE;
+
 // POST /api/ingest — authenticated batch heartbeat from the prober.
 export async function handleIngest(req: Request, env: Env): Promise<Response> {
   const auth = req.headers.get("authorization") ?? "";
@@ -125,7 +139,12 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
   // Internet monitors first, so services in the same batch see the fresh line state.
   const checks = [...incoming].sort((a, b) => Number(groupOf(b) === "internet") - Number(groupOf(a) === "internet"));
   for (const c of checks) {
-    if (!c || typeof c.id !== "string" || typeof c.up !== "boolean") continue;
+    if (!c || typeof c.up !== "boolean" || !validText(c.id, MAX_ID_LEN)) continue;
+    // Every text column is NOT NULL and ends up on the public page, so an entry
+    // with a missing/non-string/oversized field is skipped like any other
+    // malformed one (binding `undefined` would otherwise fail the whole batch
+    // part-way through with a 500).
+    if (!validText(c.name, MAX_TEXT_LEN) || !validText(c.type, MAX_ID_LEN) || !validText(c.target, MAX_TEXT_LEN)) continue;
     const monitor: MonitorRow = {
       id: c.id,
       name: c.name,
@@ -133,10 +152,10 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
       target: c.target,
       created_at: now,
       grp: groupOf(c),
-      display: typeof c.display === "string" ? c.display : null,
+      display: validText(c.display, MAX_TEXT_LEN) ? c.display : null,
     };
     await upsertMonitor(env.DB, monitor, now);
-    const latency = typeof c.latency_ms === "number" ? Math.round(c.latency_ms) : null;
+    const latency = validNumber(c.latency_ms) ? Math.round(c.latency_ms) : null;
     await applyCheck(env, monitor, c.up, latency, now, "prober");
     accepted++;
   }
@@ -157,7 +176,7 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
   } catch {
     return json({ error: "invalid json" }, { status: 400 });
   }
-  if (typeof body?.download_mbps !== "number" || typeof body.upload_mbps !== "number") {
+  if (!body || !validNumber(body.download_mbps) || !validNumber(body.upload_mbps)) {
     return json({ error: "download_mbps and upload_mbps required" }, { status: 400 });
   }
 
@@ -165,9 +184,9 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
   await insertSpeedtest(env.DB, ts, {
     download_mbps: body.download_mbps,
     upload_mbps: body.upload_mbps,
-    ping_ms: typeof body.ping_ms === "number" ? body.ping_ms : null,
-    server: typeof body.server === "string" ? body.server : null,
-    isp: typeof body.isp === "string" ? body.isp : null,
+    ping_ms: validNumber(body.ping_ms) ? body.ping_ms : null,
+    server: validText(body.server, MAX_TEXT_LEN) ? body.server : null,
+    isp: validText(body.isp, MAX_TEXT_LEN) ? body.isp : null,
   });
   // Fan out a low-speed alert to confirmed subscribers if this sample is below
   // the threshold (throttled inside notifyLowSpeed). Non-blocking-ish: awaited so
@@ -178,23 +197,79 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
 
 // ---- low-speed email subscriptions (public, double opt-in) -------------------
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Shape check for an address: something@domain.tld, no whitespace, one "@".
+// Plain string operations in linear time (the previous regex could backtrack
+// polynomially on crafted input).
+const MAX_EMAIL_LEN = 254;
+function looksLikeEmail(v: string): boolean {
+  if (v.length === 0 || v.length > MAX_EMAIL_LEN) return false;
+  for (let i = 0; i < v.length; i++) {
+    if (v[i].trim() === "") return false; // any whitespace character
+  }
+  const at = v.indexOf("@");
+  if (at <= 0 || at !== v.lastIndexOf("@")) return false;
+  const domain = v.slice(at + 1);
+  // a dot with at least one character on each side
+  const dot = domain.indexOf(".", 1);
+  return dot !== -1 && dot < domain.length - 1;
+}
 const SUBSCRIBE_WINDOW_MS = 60_000; // rate-limit window
 const SUBSCRIBE_MAX_PER_WINDOW = 5; // max new pending subscribes per window (anti-abuse)
+// Per-address gap between confirmation emails. Without it, repeating the request
+// for one (not yet confirmed) address re-sent the email every time, so the form
+// could be used to flood someone else's inbox within the global limit above.
+export const CONFIRM_RESEND_GAP_MS = 5 * 60_000;
 
 const randToken = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
 
+const escapeHtml = (v: string) =>
+  v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
 // A tiny HTML page for the confirm/unsubscribe link landings (GET in a browser).
-function landingPage(title: string, body: string): Response {
-  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} · aswincloud status</title>
+// With `action`, the page shows a button that POSTs the token back: the link in
+// the email only ever *shows* this page, so software that merely fetches links
+// (mail security scanners, link previews) can't confirm or unsubscribe anyone.
+function landingPage(
+  title: string,
+  body: string,
+  action?: { path: string; token: string; label: string },
+): Response {
+  const button = action
+    ? `<form method="post" action="${escapeHtml(action.path)}"><input type="hidden" name="token" value="${escapeHtml(action.token)}"><button type="submit">${escapeHtml(action.label)}</button></form>`
+    : `<a href="https://status.aswincloud.com">Go to status page →</a>`;
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} · aswincloud status</title>
 <style>body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0b0b0f;color:#f2f2f7;display:grid;place-items:center;min-height:100vh;margin:0}
 .box{max-width:420px;text-align:center;padding:32px;border:1px solid #26262f;border-radius:14px;background:#15151c}
-h1{font-size:19px;margin:0 0 10px}p{color:#9a9aa6;font-size:14px;margin:0 0 20px}
-a{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px}</style>
-<div class="box"><h1>${title}</h1><p>${body}</p><a href="https://status.aswincloud.com">Go to status page →</a></div>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+h1{font-size:19px;margin:0 0 10px}p{color:#9a9aa6;font-size:14px;margin:0 0 20px}form{margin:0}
+a,button{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:none;font:inherit;font-size:13px;font-weight:600;padding:9px 16px;border:0;border-radius:8px;cursor:pointer}</style>
+<div class="box"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>${button}</div></html>`;
+  // These URLs carry a subscriber's token: keep them out of caches, search
+  // indexes and Referer headers.
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-robots-tag": "noindex",
+    },
+  });
+}
+
+// The token for a confirm/unsubscribe request: the query string (the emailed
+// link, and RFC 8058 one-click POSTs from mail providers) or, for the button on
+// the landing page, the form body.
+async function linkToken(req: Request): Promise<string> {
+  const fromQuery = new URL(req.url).searchParams.get("token");
+  if (fromQuery) return fromQuery;
+  if (req.method !== "POST") return "";
+  try {
+    const v = (await req.formData()).get("token");
+    return typeof v === "string" ? v : "";
+  } catch {
+    return "";
+  }
 }
 
 // POST /api/subscribe { email } — creates a PENDING subscriber + sends a confirm
@@ -211,18 +286,12 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
     return json({ error: "invalid_json" }, { status: 400 });
   }
   const email = (typeof body?.email === "string" ? body.email : "").trim().toLowerCase();
-  if (!EMAIL_RE.test(email) || email.length > 254) {
+  if (!looksLikeEmail(email)) {
     return json({ error: "invalid_email" }, { status: 400 });
   }
 
-  // Rate-limit new pending subscribes (protects the Resend quota from abuse).
-  const now = Date.now();
-  const recent = await countPendingSince(env.DB, now - SUBSCRIBE_WINDOW_MS);
-  if (recent >= SUBSCRIBE_MAX_PER_WINDOW) {
-    return json({ error: "rate_limited" }, { status: 429 });
-  }
-
   const existing = await getSubscriberByEmail(env.DB, email);
+  const now = Date.now();
 
   // If the requester is signed in AND subscribing their OWN verified email, the
   // session already proves they own it — skip double opt-in and activate directly.
@@ -239,6 +308,17 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
   // same as a fresh request so the endpoint doesn't leak who's already subscribed.
   if (existing && existing.status === "active") {
     return json({ ok: true, status: "pending" });
+  }
+  // Still pending and mailed moments ago (created_at is refreshed on every send):
+  // same response, but no second email and the link already sent stays valid.
+  if (existing && now - existing.created_at < CONFIRM_RESEND_GAP_MS) {
+    return json({ ok: true, status: "pending" });
+  }
+
+  // Rate-limit new pending subscribes (protects the Resend quota from abuse).
+  const recent = await countPendingSince(env.DB, now - SUBSCRIBE_WINDOW_MS);
+  if (recent >= SUBSCRIBE_MAX_PER_WINDOW) {
+    return json({ error: "rate_limited" }, { status: 429 });
   }
 
   // Always mint a fresh confirm token; keep the existing unsub token if any so a
@@ -270,22 +350,55 @@ export async function handleSetThreshold(req: Request, env: Env): Promise<Respon
   return json({ ok: true, mbps: Math.round(mbps) });
 }
 
-// GET /api/subscribe/confirm?token=... — activate a pending subscriber.
+// /api/subscribe/confirm — activate a pending subscriber.
+//   GET  ?token=…  shows a "Confirm" button (changes nothing)
+//   POST           activates and sends the welcome email
 export async function handleSubscribeConfirm(req: Request, env: Env): Promise<Response> {
-  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const token = await linkToken(req);
   if (!token) return landingPage("Invalid link", "This confirmation link is missing its token.");
+  const expired = () => landingPage("Link expired", "This confirmation link is invalid or already used.");
+  const already = () => landingPage("Already confirmed ✓", "This subscription is already active. Nothing more to do.");
+
+  if (req.method !== "POST") {
+    const sub = await getSubscriberByConfirmToken(env.DB, token);
+    if (!sub) return expired();
+    if (sub.status === "active") return already();
+    return landingPage(
+      "Confirm your subscription",
+      `Get an email at ${sub.email} if the home internet speed drops below the alert threshold.`,
+      { path: "/api/subscribe/confirm", token, label: "Confirm subscription" },
+    );
+  }
+
   const row = await confirmSubscriber(env.DB, token, Date.now());
-  if (!row) return landingPage("Link expired", "This confirmation link is invalid or already used.");
+  if (!row) return expired();
+  // Only the request that actually activated the row sends the welcome email.
+  if (!row.activated) return already();
   await sendWelcomeEmail(env, row.email, row.unsub_token);
   return landingPage("You're subscribed ✓", "You'll get an email if the home internet speed drops below the alert threshold.");
 }
 
-// GET /api/subscribe/unsubscribe?token=... — remove a subscriber.
+// /api/subscribe/unsubscribe — remove a subscriber.
+//   GET  ?token=…  shows an "Unsubscribe" button (changes nothing)
+//   POST           removes the subscriber; also the target of the one-click
+//                  List-Unsubscribe header on every alert email (RFC 8058)
 export async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
-  const token = new URL(req.url).searchParams.get("token") ?? "";
+  const token = await linkToken(req);
   if (!token) return landingPage("Invalid link", "This unsubscribe link is missing its token.");
+  const gone = () => landingPage("Already removed", "That subscription was already removed (or the link is invalid).");
+
+  if (req.method !== "POST") {
+    const sub = await getSubscriberByUnsubToken(env.DB, token);
+    if (!sub) return gone();
+    return landingPage("Unsubscribe?", `Stop sending speed alerts to ${sub.email}.`, {
+      path: "/api/subscribe/unsubscribe",
+      token,
+      label: "Unsubscribe",
+    });
+  }
+
   const email = await unsubscribeByToken(env.DB, token);
-  if (!email) return landingPage("Already removed", "That subscription was already removed (or the link is invalid).");
+  if (!email) return gone();
   return landingPage("Unsubscribed", "You won't receive any more speed alerts. You can re-subscribe anytime.");
 }
 
@@ -365,11 +478,12 @@ export async function handleRequestTest(req: Request, env: Env): Promise<Respons
   return json({ ok: true, requestedAt: now });
 }
 
-// GET /api/agent-ws — the home agent opens its persistent link here (INGEST_TOKEN
-// via query, since WebSocket clients can't set Authorization headers everywhere).
+// GET /api/agent-ws — the home agent opens its persistent link here. The agent
+// sends INGEST_TOKEN as a Bearer header; `?token=` is still accepted so agents
+// built before that change keep working (a URL ends up in logs, a header doesn't).
 export async function handleAgentWs(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
-  const token = url.searchParams.get("token") ?? bearer(req);
+  const token = bearer(req) || (url.searchParams.get("token") ?? "");
   if (!env.INGEST_TOKEN || !constantTimeEqualString(token, env.INGEST_TOKEN)) {
     return new Response("unauthorized", { status: 401 });
   }

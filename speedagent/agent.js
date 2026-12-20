@@ -14,9 +14,10 @@ const INGEST_URL = process.env.INGEST_URL || "https://status.aswincloud.com/api/
 const INTERVAL = (Number(process.env.INTERVAL_SECONDS) || 900) * 1000; // default 15 min
 const SPEEDTEST = process.env.SPEEDTEST_BIN || "speedtest";
 // Persistent control link: derive the wss:// agent-ws URL from the ingest URL.
-const WS_URL =
-  process.env.WS_URL ||
-  INGEST_URL.replace(/^http/, "ws").replace(/\/speedtest$/, `/agent-ws?token=${encodeURIComponent(TOKEN || "")}`);
+// The token travels in the Authorization header (see connect()), not in the URL,
+// so it doesn't end up in request logs along the way.
+const WS_URL = process.env.WS_URL || INGEST_URL.replace(/^http/, "ws").replace(/\/speedtest$/, "/agent-ws");
+const PUSH_TIMEOUT_MS = 30_000; // a hung upload must not block later tests
 
 if (!TOKEN) {
   console.error("FATAL: INGEST_TOKEN env var is required.");
@@ -55,6 +56,7 @@ async function push(sample) {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
     body: JSON.stringify(sample),
+    signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`ingest ${res.status}: ${await res.text()}`);
 }
@@ -108,7 +110,8 @@ function connect() {
   console.log(`[${new Date().toISOString()}] control link connecting…`);
   let sock;
   try {
-    sock = new WebSocket(WS_URL);
+    // Node's built-in WebSocket takes request headers as an (undici) extension.
+    sock = new WebSocket(WS_URL, { headers: { authorization: `Bearer ${TOKEN}` } });
   } catch (e) {
     scheduleReconnect(`connect threw: ${e.message}`);
     return;

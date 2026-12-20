@@ -66,6 +66,33 @@ describe("POST /api/ingest payload", () => {
     expect(await rows("SELECT name, display FROM monitors WHERE id = 'torrent'")).toEqual([{ name: "Renamed", display: "public label" }]);
   });
 
+  it("skips entries with missing, non-string or oversized text fields instead of failing the batch", async () => {
+    const r = await ingest([
+      { id: "no-name", up: true },
+      service(true, { id: "bad-target", target: 42 }),
+      service(true, { id: "bad-type", type: null }),
+      service(true, { id: "empty-name", name: "" }),
+      service(true, { id: "x".repeat(65) }),
+      service(true, { id: "long-name", name: "n".repeat(256) }),
+      service(true),
+    ]);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ ok: true, accepted: 1 });
+    expect(await rows("SELECT id FROM monitors")).toEqual([{ id: "torrent" }]);
+    expect(await rows("SELECT monitor_id FROM checks")).toEqual([{ monitor_id: "torrent" }]);
+  });
+
+  it("drops an unusable display label but keeps the check", async () => {
+    await ingest([service(true, { display: "d".repeat(256) })]);
+    expect(await rows("SELECT id, display FROM monitors")).toEqual([{ id: "torrent", display: null }]);
+  });
+
+  it.each(["-5", "1e999", "1e12"])("stores null latency for the non-measurement %s", async (latency_ms) => {
+    const body = `{"checks":[${JSON.stringify(service(true)).replace('"latency_ms":80', `"latency_ms":${latency_ms}`)}]}`;
+    expect((await post("/api/ingest", body, `Bearer ${INGEST}`)).status).toBe(200);
+    expect(await rows("SELECT latency_ms FROM checks")).toEqual([{ latency_ms: null }]);
+  });
+
   it("stores null latency for non-numeric values", async () => {
     await ingest([service(true, { latency_ms: "fast" })]);
     expect(await rows("SELECT latency_ms FROM checks")).toEqual([{ latency_ms: null }]);
@@ -81,6 +108,9 @@ describe("POST /api/speedtest", () => {
   it("validates the numbers", async () => {
     expect((await post("/api/speedtest", "{", `Bearer ${INGEST}`)).status).toBe(400);
     expect((await post("/api/speedtest", { download_mbps: "300", upload_mbps: 300 }, `Bearer ${INGEST}`)).status).toBe(400);
+    expect((await post("/api/speedtest", { download_mbps: -1, upload_mbps: 300 }, `Bearer ${INGEST}`)).status).toBe(400);
+    expect((await post("/api/speedtest", '{"download_mbps":300,"upload_mbps":1e999}', `Bearer ${INGEST}`)).status).toBe(400);
+    expect(await rows("SELECT id FROM speedtests")).toEqual([]);
   });
 
   it("stores a sample, dropping wrongly-typed optional fields", async () => {
@@ -97,7 +127,54 @@ describe("POST /api/speedtest", () => {
   });
 });
 
+describe("hardening", () => {
+  const CSP = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'";
+
+  it("every Worker response carries the baseline security headers", async () => {
+    const responses = [
+      await call("/api/health"),
+      await call("/api/nope"),
+      await call("/api/status"),
+      await call("/api/status"), // second read may come from the edge cache
+      await call("/api/can-test"),
+      await call("/api/auth/login"),
+      await call("/api/subscribe/confirm?token=bogus"),
+      await post("/api/ingest", { checks: [] }, "Bearer nope"),
+    ];
+    for (const r of responses) {
+      expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(r.headers.get("x-frame-options")).toBe("DENY");
+      expect(r.headers.get("content-security-policy")).toBe(CSP);
+      expect(r.headers.get("referrer-policy")).toBeTruthy();
+    }
+  });
+
+  it("public/_headers gives the static page the same policy", async () => {
+    const { default: raw } = await import("../public/_headers?raw");
+    expect(raw).toContain(`Content-Security-Policy: ${CSP}`);
+    expect(raw).toContain("X-Frame-Options: DENY");
+    expect(raw).toContain("X-Content-Type-Options: nosniff");
+  });
+
+  it("an unexpected failure is a JSON 500, not an unhandled exception", async () => {
+    const broken = testEnv({ DB: { prepare() { throw new Error("D1 unavailable"); } } as unknown as D1Database });
+    const r = await call("/api/status", {}, broken);
+    expect(r.status).toBe(500);
+    expect(await r.json()).toEqual({ error: "internal error" });
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(r.headers.get("x-frame-options")).toBe("DENY");
+  });
+});
+
 describe("misc routes", () => {
+  it("HEAD works on the read-only endpoints", async () => {
+    for (const path of ["/api/health", "/api/status"]) {
+      const r = await call(path, { method: "HEAD" });
+      expect(r.status).toBe(200);
+    }
+    expect((await call("/api/status", { method: "HEAD" })).headers.get("cache-control")).toBe("public, max-age=120");
+  });
+
   it("health and 404", async () => {
     expect(await (await call("/api/health")).text()).toBe("ok");
     const r = await call("/api/nope");

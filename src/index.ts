@@ -12,6 +12,8 @@ import {
   latestCheck,
   pruneOldChecks,
   pruneOldSpeedtests,
+  prunePendingSubscribers,
+  PENDING_SUBSCRIBER_TTL_MS,
 } from "./db";
 import {
   applyCheck,
@@ -31,40 +33,97 @@ import { handleCallback, handleLogin, handleLogout, handleProviders } from "./au
 
 export { AgentLink } from "./agent-link";
 
-export default {
-  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(req.url);
-    const p = url.pathname;
+// Endpoints a signed-in browser session can act on. The session cookie is
+// SameSite=Lax, which already keeps it off cross-site POST/PATCH; refusing a
+// foreign Origin outright is a second, independent check. Requests with no
+// Origin header (curl, cron, the control token) are unaffected.
+const SESSION_ACTIONS = new Set(["/api/request-test", "/api/subscribe", "/api/subscribe/threshold"]);
 
-    if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env);
-    if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env);
-    if (p === "/api/agent-ws") return handleAgentWs(req, env);
-    if (p === "/api/can-test" && req.method === "GET") return handleCanTest(req, env);
-    if (p === "/api/control-check" && req.method === "POST") return handleControlCheck(req, env);
-    if (p === "/api/request-test" && req.method === "POST") return handleRequestTest(req, env);
-    if (p === "/api/status" && req.method === "GET") return handleStatus(req, env, ctx);
+function crossOrigin(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin");
+  return origin !== null && origin !== url.origin;
+}
 
-    // Low-speed email subscriptions (public; double opt-in)
-    if (p === "/api/subscribe" && req.method === "POST") return handleSubscribe(req, env);
-    if (p === "/api/subscribe/confirm" && req.method === "GET") return handleSubscribeConfirm(req, env);
-    if (p === "/api/subscribe/unsubscribe" && req.method === "GET") return handleUnsubscribe(req, env);
-    if (p === "/api/subscribe/threshold" && req.method === "PATCH") return handleSetThreshold(req, env);
+async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(req.url);
+  const p = url.pathname;
 
-    // Sign-in via the central OAuth broker (Google / GitHub / Microsoft)
-    if (p === "/api/auth/providers" && req.method === "GET") return handleProviders(req, env);
-    if (p === "/api/auth/login") return handleLogin(req, env);
-    if (p === "/api/auth/callback") return handleCallback(req, env);
-    if (p === "/api/auth/logout") return handleLogout(req);
-
-    if (p === "/api/health") {
-      return new Response("ok", { headers: { "content-type": "text/plain" } });
-    }
-
-    // Anything else under /api is a 404; non-api routes never reach the Worker.
-    return new Response(JSON.stringify({ error: "not found" }), {
-      status: 404,
+  if (SESSION_ACTIONS.has(p) && req.method !== "GET" && crossOrigin(req, url)) {
+    return new Response(JSON.stringify({ error: "cross-origin request refused" }), {
+      status: 403,
       headers: { "content-type": "application/json" },
     });
+  }
+
+  if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env);
+  if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env);
+  if (p === "/api/agent-ws") return handleAgentWs(req, env);
+  if (p === "/api/can-test" && req.method === "GET") return handleCanTest(req, env);
+  if (p === "/api/control-check" && req.method === "POST") return handleControlCheck(req, env);
+  if (p === "/api/request-test" && req.method === "POST") return handleRequestTest(req, env);
+  // HEAD is what many uptime checkers and `curl -I` send; the runtime drops the body.
+  if (p === "/api/status" && (req.method === "GET" || req.method === "HEAD")) return handleStatus(req, env, ctx);
+
+  // Low-speed email subscriptions (public; double opt-in)
+  if (p === "/api/subscribe" && req.method === "POST") return handleSubscribe(req, env);
+  // GET shows a page with a button; only the POST changes anything.
+  if (p === "/api/subscribe/confirm" && (req.method === "GET" || req.method === "POST")) return handleSubscribeConfirm(req, env);
+  if (p === "/api/subscribe/unsubscribe" && (req.method === "GET" || req.method === "POST")) return handleUnsubscribe(req, env);
+  if (p === "/api/subscribe/threshold" && req.method === "PATCH") return handleSetThreshold(req, env);
+
+  // Sign-in via the central OAuth broker (Google / GitHub / Microsoft)
+  if (p === "/api/auth/providers" && req.method === "GET") return handleProviders(req, env);
+  if (p === "/api/auth/login") return handleLogin(req, env);
+  if (p === "/api/auth/callback") return handleCallback(req, env);
+  if (p === "/api/auth/logout") return handleLogout(req);
+
+  if (p === "/api/health") {
+    return new Response("ok", { headers: { "content-type": "text/plain" } });
+  }
+
+  // Anything else under /api is a 404; non-api routes never reach the Worker.
+  return new Response(JSON.stringify({ error: "not found" }), {
+    status: 404,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+// Baseline headers for everything the Worker itself returns (JSON, redirects and
+// the small confirm/unsubscribe pages). The static page gets the same set from
+// public/_headers. A handler's own value for a header wins.
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "content-security-policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+};
+
+function withSecurityHeaders(res: Response): Response {
+  // A WebSocket upgrade must be passed through untouched.
+  if (res.status === 101 || res.webSocket) return res;
+  const out = new Response(res.body, res); // re-wrap: cached/DO responses are immutable
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (!out.headers.has(k)) out.headers.set(k, v);
+  }
+  return out;
+}
+
+export default {
+  // An unexpected failure (e.g. D1 briefly unavailable) answers with the same
+  // JSON error shape as every other API error instead of an opaque platform
+  // error page; details go to the Worker logs only.
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return withSecurityHeaders(await route(req, env, ctx));
+    } catch (err) {
+      console.error("unhandled error", req.method, new URL(req.url).pathname, err);
+      return withSecurityHeaders(
+        new Response(JSON.stringify({ error: "internal error" }), {
+          status: 500,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        }),
+      );
+    }
   },
 
   // Cron: every minute. Watchdog for dead probers + retention.
@@ -87,5 +146,6 @@ export default {
     await pruneOldChecks(env.DB, now - RETENTION_MS);
     await pruneOldSpeedtests(env.DB, now - RETENTION_MS);
     await pruneOldDailyStats(env.DB, now);
+    await prunePendingSubscribers(env.DB, now - PENDING_SUBSCRIBER_TTL_MS);
   },
 };

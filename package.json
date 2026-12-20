@@ -11,6 +11,7 @@
     "tail": "wrangler tail",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:prober": "node --test prober/prober.test.js",
     "test:e2e": "playwright test"
   },
   "devDependencies": {

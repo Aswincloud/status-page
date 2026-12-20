@@ -17,6 +17,7 @@ export interface OutCall {
   method: string;
   auth: string | null;
   body: any;
+  signal: AbortSignal; // the caller's abort/timeout signal
 }
 
 /**
@@ -39,7 +40,7 @@ export const net = {
     const text = req.method === "GET" ? "" : await req.text();
     let body: unknown = text;
     try { body = text ? JSON.parse(text) : null; } catch { /* keep text */ }
-    const call: OutCall = { url: req.url, method: req.method, auth: req.headers.get("authorization"), body };
+    const call: OutCall = { url: req.url, method: req.method, auth: req.headers.get("authorization"), body, signal: req.signal };
     net.calls.push(call);
     for (const o of net.overrides) {
       const r = await o(call);

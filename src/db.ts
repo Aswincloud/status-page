@@ -64,6 +64,8 @@ export const RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 // How many UTC days of aggregated history daily_stats keeps (drives the bar).
 export const ROLLUP_RETENTION_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// How long an unconfirmed (pending) subscriber row, and its confirm link, lives.
+export const PENDING_SUBSCRIBER_TTL_MS = 7 * DAY_MS;
 
 export async function upsertMonitor(
   db: D1Database,
@@ -316,17 +318,50 @@ export async function upsertPendingSubscriber(
     .run();
 }
 
-// Activate a pending subscriber by its confirm token. Returns the row if matched.
-export async function confirmSubscriber(db: D1Database, token: string, now: number): Promise<SubscriberRow | null> {
-  const row = await db.prepare(`SELECT * FROM subscribers WHERE confirm_token = ?`).bind(token).first<SubscriberRow>();
-  if (!row) return null;
-  if (row.status !== "active") {
-    await db
-      .prepare(`UPDATE subscribers SET status = 'active', confirmed_at = ? WHERE id = ?`)
-      .bind(now, row.id)
-      .run();
-  }
-  return row;
+// Activate a pending subscriber by its confirm token. The flip is a single
+// conditional UPDATE, so `activated` is true for exactly one request per
+// subscription: repeat clicks (or a mail scanner pre-fetching the link) find the
+// row already active and must not trigger another welcome email.
+export async function confirmSubscriber(
+  db: D1Database,
+  token: string,
+  now: number,
+): Promise<{ email: string; unsub_token: string; activated: boolean } | null> {
+  const flipped = await db
+    .prepare(
+      `UPDATE subscribers SET status = 'active', confirmed_at = ?
+       WHERE confirm_token = ? AND status <> 'active'
+       RETURNING email, unsub_token`,
+    )
+    .bind(now, token)
+    .first<{ email: string; unsub_token: string }>();
+  if (flipped) return { ...flipped, activated: true };
+  const row = await db
+    .prepare(`SELECT email, unsub_token FROM subscribers WHERE confirm_token = ?`)
+    .bind(token)
+    .first<{ email: string; unsub_token: string }>();
+  return row ? { ...row, activated: false } : null;
+}
+
+// Read-only lookups for the confirm/unsubscribe landing pages (GET changes nothing).
+export async function getSubscriberByConfirmToken(
+  db: D1Database,
+  token: string,
+): Promise<{ email: string; status: string } | null> {
+  return await db
+    .prepare(`SELECT email, status FROM subscribers WHERE confirm_token = ?`)
+    .bind(token)
+    .first<{ email: string; status: string }>();
+}
+
+export async function getSubscriberByUnsubToken(db: D1Database, token: string): Promise<{ email: string } | null> {
+  return await db.prepare(`SELECT email FROM subscribers WHERE unsub_token = ?`).bind(token).first<{ email: string }>();
+}
+
+// Drop sign-ups that were never confirmed. They hold an email address nobody
+// proved they own, and would otherwise sit in the table forever.
+export async function prunePendingSubscribers(db: D1Database, olderThan: number): Promise<void> {
+  await db.prepare(`DELETE FROM subscribers WHERE status = 'pending' AND created_at < ?`).bind(olderThan).run();
 }
 
 // Remove a subscriber by its unsubscribe token. Returns the email if matched.

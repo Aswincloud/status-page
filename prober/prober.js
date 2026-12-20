@@ -13,7 +13,8 @@ import { dirname, join } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const cfg = JSON.parse(readFileSync(join(__dirname, "config.json"), "utf8"));
+// CONFIG_PATH lets tests (or an alternative mount) point at another file.
+const cfg = JSON.parse(readFileSync(process.env.CONFIG_PATH || join(__dirname, "config.json"), "utf8"));
 const TOKEN = process.env.INGEST_TOKEN;
 const INGEST_URL = process.env.INGEST_URL || cfg.ingestUrl;
 const INTERVAL = (cfg.intervalSeconds || 30) * 1000;
@@ -26,6 +27,9 @@ const CONFIRM_SECONDS = cfg.confirmSeconds || 5; // window length
 const CONFIRM_SAMPLES = cfg.confirmSamples || 5; // samples within the window
 const SAMPLE_TIMEOUT = cfg.sampleTimeoutSec || 2; // per-sample timeout (kept short so the window stays ~CONFIRM_SECONDS)
 const lastState = new Map(); // monitor id → last reported up(bool), for hysteresis
+// The push to the Worker must never stall the loop: a hung request would stop
+// every heartbeat and the watchdog would then report a false outage.
+const PUSH_TIMEOUT_MS = (cfg.pushTimeoutSec || 15) * 1000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,6 +40,19 @@ if (!TOKEN) {
 if (!INGEST_URL || INGEST_URL.includes("PLACEHOLDER")) {
   console.error("FATAL: set ingestUrl in config.json (or INGEST_URL env).");
   process.exit(1);
+}
+
+// The Worker skips any check whose id/name/type/target isn't a non-empty string,
+// so say so here, at startup, instead of leaving a monitor silently missing.
+if (!Array.isArray(cfg.monitors) || cfg.monitors.length === 0) {
+  console.error("FATAL: config.json has no monitors[].");
+  process.exit(1);
+}
+for (const mon of cfg.monitors) {
+  const missing = ["id", "name", "type", "target"].filter((k) => typeof mon?.[k] !== "string" || mon[k] === "");
+  if (missing.length) {
+    console.warn(`config: monitor ${JSON.stringify(mon?.id ?? mon)} is missing ${missing.join(", ")}; the Worker will ignore it`);
+  }
 }
 
 // ---- fresh DNS for dynamic-IP targets ----
@@ -106,8 +123,12 @@ async function checkHttp(url, timeoutSec = 8) {
   const timer = setTimeout(() => ctrl.abort(), timeoutSec * 1000);
   try {
     const res = await fetch(url, { method: "GET", redirect: "follow", signal: ctrl.signal });
+    const latency_ms = Date.now() - t0;
+    // Only the status matters. Release the body, or each check would keep its
+    // connection (and buffered data) alive until garbage collection.
+    res.body?.cancel().catch(() => {});
     // Up if the server answered with anything below 500.
-    return { up: res.status < 500, latency_ms: Date.now() - t0 };
+    return { up: res.status < 500, latency_ms };
   } catch {
     return { up: false, latency_ms: null };
   } finally {
@@ -130,7 +151,11 @@ function checkTcp(host, port, timeoutSec = 5) {
     sock.once("connect", () => finish(true));
     sock.once("timeout", () => finish(false));
     sock.once("error", () => finish(false));
-    sock.connect(port, host);
+    try {
+      sock.connect(port, host); // throws synchronously on an out-of-range port
+    } catch {
+      finish(false);
+    }
   });
 }
 
@@ -183,8 +208,17 @@ async function confirmedCheck(mon) {
 // ---- main loop ----
 
 async function cycle() {
+  // One broken monitor (bad target, unexpected error) is reported down on its
+  // own; it must not take the whole cycle, and every other heartbeat, with it.
   const results = await Promise.all(
-    cfg.monitors.map(async (mon) => ({ mon, r: await confirmedCheck(mon) })),
+    cfg.monitors.map(async (mon) => {
+      try {
+        return { mon, r: await confirmedCheck(mon) };
+      } catch (err) {
+        console.error(`check for ${mon?.id} threw: ${err?.message ?? err}; reporting down`);
+        return { mon, r: { up: false, latency_ms: null, flapped: false } };
+      }
+    }),
   );
   // What we send the Worker (its schema doesn't include `flapped` / `freshDns`).
   const checks = results.map(({ mon, r }) => ({
@@ -206,11 +240,16 @@ async function cycle() {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
       body: JSON.stringify({ checks }),
+      signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
     });
     if (!res.ok) {
       console.error(`[${new Date().toISOString()}] ingest ${res.status} — ${summary}`);
     } else {
-      console.log(`[${new Date().toISOString()}] ok — ${summary}`);
+      const { accepted } = await res.json().catch(() => ({}));
+      const dropped = typeof accepted === "number" && accepted < checks.length
+        ? ` (Worker accepted only ${accepted}/${checks.length}; check config.json)`
+        : "";
+      console.log(`[${new Date().toISOString()}] ok — ${summary}${dropped}`);
     }
   } catch (err) {
     // Network blip pushing to the Worker — the Worker's watchdog covers the gap.
@@ -226,7 +265,12 @@ console.log(
 // Self-scheduling loop: wait INTERVAL AFTER each cycle finishes, so a slow cycle
 // (e.g. a down-confirm window) can never overlap the next one.
 async function loop() {
-  await cycle();
+  try {
+    await cycle();
+  } catch (err) {
+    // Never let one bad cycle end the process' only loop.
+    console.error(`[${new Date().toISOString()}] cycle failed: ${err?.message ?? err}`);
+  }
   setTimeout(loop, INTERVAL);
 }
 loop();

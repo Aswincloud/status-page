@@ -78,7 +78,7 @@ straight away (one connection per cycle). Only a possible flip triggers the 5-sa
 
 - **Overall banner** — *All systems operational · Partial outage · Major outage*
 - **Per-monitor cards** with a live status pill
-- **90-day uptime bar** — hover any day for that day's uptime %
+- **90-day uptime bar** — hover any day for that day's uptime % (brief blips ≥ 99% are shaded lighter than real outages)
 - **Uptime %** over 24h / 7d / 30d
 - **Response-time chart** (last 2 hours, SVG, breaks the line on downtime)
 - **Internet speed graph** — real download/upload Mbps over time (current · avg · peak),
@@ -180,8 +180,8 @@ docker compose logs -f          # expect: "ok — ↓329.8 ↑333.4 Mbps · ping
 Each test uses real bandwidth (~25 MB down + ~10 MB up). Change the cadence with
 `INTERVAL_SECONDS` in `docker-compose.yml`. The image auto-detects x86_64 / arm64 (the `node:26-alpine` base has no 32-bit ARM build, so armv7 hosts aren't supported).
 
-The agent also keeps a persistent **outbound WebSocket** to the Worker (held by a
-Durable Object) so an owner can trigger an **on-demand test** with no polling — see
+The agent also keeps a persistent **outbound WebSocket** to the Worker (authenticated
+with the same token in an `Authorization` header, and held by a Durable Object) so an owner can trigger an **on-demand test** with no polling — see
 the next section.
 
 ---
@@ -241,6 +241,9 @@ Edit `prober/config.json`, then `docker compose restart`. The new card appears a
 }
 ```
 
+> A monitor needs `id`, `name`, `type` and `target` (non-empty strings; `id`/`type` up to 64
+> characters, the rest up to 255). The prober warns at startup about entries the Worker
+> would ignore, and a monitor whose check errors is reported down without affecting the others.
 > `ping`/`tcp` to LAN addresses require the prober to have a network route to them.
 > `group` defaults to `service`; `display` (optional) replaces `type · target` on the page.
 > To delete a monitor's history immediately:
@@ -301,6 +304,9 @@ cd prober && INGEST_TOKEN=devtoken INGEST_URL=http://localhost:8787/api/ingest n
 
 Open `http://localhost:8787`.
 
+Tests: `npm test` (Worker, in workerd with a local D1), `npm run test:prober` (the prober
+against a local HTTP server) and `npm run test:e2e` (Playwright against `wrangler dev`).
+
 ---
 
 ## 📝 Notes & limits
@@ -311,6 +317,8 @@ Open `http://localhost:8787`.
 - Tunables: `STALE_MS` (2 min) and `RETENTION_MS` (90 d) in `src/db.ts`; check
   interval in `prober/config.json` (`intervalSeconds`).
 - Secrets (`INGEST_TOKEN`, alert credentials) are **Cloudflare Worker secrets** — never committed.
+- Security headers (no framing, `nosniff`, referrer policy) are set in two places that must
+  stay in sync: `public/_headers` for the static page and `SECURITY_HEADERS` in `src/index.ts` for `/api/*`.
 
 ---
 

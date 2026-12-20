@@ -168,7 +168,27 @@
       if (e.target.closest("[data-close]")) closeModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !modal.hidden) closeModal();
+      if (modal.hidden) return;
+      if (e.key === "Escape") return closeModal();
+      // Keep Tab inside the dialog (it's aria-modal; the page behind is inert to
+      // pointer users via the backdrop, so make it so for keyboard users too).
+      if (e.key !== "Tab") return;
+      const focusable = [...modal.querySelectorAll("button, input, a[href]")].filter(
+        (el) => !el.disabled && el.getClientRects().length > 0,
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!modal.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     });
 
     // Prefill the email for the signed-in owner, and show/hide the threshold
@@ -270,10 +290,10 @@
     const code = new URLSearchParams(location.search).get("auth");
     if (!code) return;
     const messages = {
-      denied: "That Google account isn't authorized. Sign in with the owner account.",
-      unverified: "That Google account's email isn't verified.",
+      denied: "That account isn't authorized. Sign in with the owner account.",
+      unverified: "That account's email isn't verified with its provider.",
       state: "Sign-in expired or was interrupted. Please try again.",
-      exchange: "Couldn't complete sign-in with Google. Please try again.",
+      exchange: "Couldn't complete sign-in. Please try again.",
       config: "Sign-in isn't configured on the server.",
     };
     const msg = messages[code] || "Sign-in didn't complete.";
@@ -388,7 +408,10 @@
   }
 
   // ---- helpers ----
-  const pct = (v) => (v == null ? "—" : `${v.toFixed(v >= 99.95 || v === 0 ? (v === 100 ? 0 : 2) : 2)}%`);
+  // Uptime figures round DOWN: 99.996% must never print as "100%" (and a day
+  // with a failed check must never read "100% up").
+  const uptimeNum = (v) => (v === 100 ? "100" : (Math.floor(v * 100) / 100).toFixed(2));
+  const pct = (v) => (v == null ? "—" : `${uptimeNum(v)}%`);
 
   function relTime(ts) {
     if (!ts) return "never";
@@ -557,6 +580,20 @@
       title.textContent = "No monitors yet";
       sub.textContent = "Waiting for the first heartbeat";
     }
+    reflectTab(data.overall, title.textContent);
+  }
+
+  // ---- tab title + favicon follow the overall state ----
+  // A pinned/background tab should show an outage without being opened: the dot
+  // favicon takes the banner's colour and the title leads with the headline.
+  const BASE_TITLE = document.title;
+  const FAVICON_COLORS = { operational: "#30d158", partial: "#ffd60a", major: "#ff453a" };
+  function reflectTab(overall, headline) {
+    const color = FAVICON_COLORS[overall] || "#8e8e93";
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='44' fill='${color}'/></svg>`;
+    const icon = $('link[rel="icon"]');
+    if (icon) icon.href = "data:image/svg+xml," + encodeURIComponent(svg);
+    document.title = overall === "partial" || overall === "major" ? `${headline} — aswincloud status` : BASE_TITLE;
   }
 
   // ---- chart scale + axes ----------------------------------------------------
@@ -584,7 +621,10 @@
       // tight band → partial baseline lift (keeps some zero context)
       lo = Math.max(0, dMin - range * 1.2 - dMax * 0.04);
     }
-    const step = niceNum((dMax - lo) / 3 || 1, true);
+    // Tick labels are whole numbers (fmtTick), so never step by less than 1:
+    // a flat series (e.g. a steady 20 ms) used to get ticks 19.2, 19.4, … which
+    // all printed as "19"/"20" several times over.
+    const step = Math.max(1, niceNum((dMax - lo) / 3 || 1, true));
     const base = Math.max(0, Math.floor(lo / step) * step);
     const headroom = (dMax - base) * 0.04;
     let top = Math.ceil((dMax + headroom) / step) * step;
@@ -825,6 +865,13 @@
   }
 
   // ---- monitor card ----
+  // Day cell colour. The API's "partial" covers anything from one missed check to
+  // a near-total outage; split off brief blips (>= 99% up, i.e. under ~15 min of
+  // downtime) so a 30-second drop doesn't paint the day like a long outage.
+  const MINOR_UPTIME = 99;
+  const dayClass = (d) => (d.state === "partial" && d.uptime != null && d.uptime >= MINOR_UPTIME ? "minor" : d.state);
+
+  let cardUid = 0; // per-render id for SVG defs/hover lookup (never monitor-supplied text)
   function renderCard(m, lineDown) {
     const card = document.createElement("div");
     card.className = m.group === "internet" ? "card card--line" : "card";
@@ -842,11 +889,18 @@
         const label =
           d.state === "nodata"
             ? "No data"
-            : `${d.uptime != null ? d.uptime.toFixed(d.uptime === 100 ? 0 : 1) + "% up" : ""}`;
+            : `${d.uptime != null ? uptimeNum(d.uptime) + "% up" : ""}`;
         const date = new Date(d.day).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-        return `<div class="day ${d.state}" data-tip="${date} · ${label || d.state}"></div>`;
+        return `<div class="day ${dayClass(d)}" data-tip="${date} · ${label || d.state}"></div>`;
       })
       .join("");
+    // The bar is hover-only detail; give assistive tech a one-line summary instead.
+    const tracked = m.days.filter((d) => d.state !== "nodata");
+    const imperfect = tracked.filter((d) => d.state !== "up").length;
+    const daySummary = tracked.length
+      ? `Daily uptime for the last ${tracked.length} day${tracked.length === 1 ? "" : "s"} with data: ` +
+        (imperfect ? `${imperfect} day${imperfect === 1 ? "" : "s"} with downtime` : "no downtime")
+      : "No uptime history yet";
 
     const firstDay = m.days.find((d) => d.state !== "nodata");
     const rangeLabel = firstDay
@@ -856,7 +910,7 @@
     const lastLatency =
       m.last_latency_ms != null ? `<b>${Math.round(m.last_latency_ms)} ms</b>` : "—";
 
-    const latChart = latencyChart(m.latency, m.id);
+    const latChart = latencyChart(m.latency, "c" + cardUid++);
 
     card.innerHTML = `
       <div class="card-top">
@@ -870,7 +924,7 @@
         <span class="pill ${statusClass}">${statusLabel}</span>
       </div>
 
-      <div class="daybar">${dayHtml}</div>
+      <div class="daybar" role="img" aria-label="${escapeHtml(daySummary)}">${dayHtml}</div>
       <div class="daybar-legend"><span>${rangeLabel}</span><span>today</span></div>
 
       <div class="stats">
@@ -963,6 +1017,7 @@
   }
 
   // ---- main render + poll ----
+  let lastGeneratedAt = null; // generated_at of the last snapshot that rendered
   async function tick() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
@@ -991,9 +1046,19 @@
 
       renderSpeed(data.speed);
       renderIncidents(data.incidents);
+      lastGeneratedAt = data.generated_at;
       $("#updated").textContent = "Updated " + relTime(data.generated_at);
     } catch (err) {
       $("#overall-sub").textContent = "Couldn't reach the status API — retrying…";
+      if (lastGeneratedAt) {
+        // Keep the age honest: what's on screen is the last good snapshot.
+        $("#updated").textContent = `Updated ${relTime(lastGeneratedAt)} · refresh failed`;
+      } else {
+        // Nothing ever loaded: don't leave "Loading status…" up forever.
+        $("#overall-title").textContent = "Status unavailable";
+        $("#monitors").removeAttribute("aria-busy");
+        reflectTab("unknown", "");
+      }
       console.error(err);
     }
   }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { liveSpeedThreshold, notify, notifyLowSpeed } from "../src/alerts";
 import { setControl } from "../src/db";
 import { db, monitorRow, net, rows, testEnv } from "./helpers";
@@ -51,6 +51,24 @@ describe("notify: channel dispatch", () => {
     });
     await expect(notify(testEnv(), monitorRow(), { kind: "down", since: 0 })).resolves.toBeUndefined();
     expect(net.to("api.telegram.org")).toHaveLength(1);
+  });
+
+  it("a provider that never answers is cut off by the send timeout and the others still go out", async () => {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeouts: number[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      timeouts.push(ms);
+      return realTimeout(30); // same mechanism, shortened so the test is quick
+    });
+    net.overrides.push((c) => {
+      if (new URL(c.url).host !== "slack.com") return undefined;
+      // Accepts the request, never responds: only the caller's signal ends it.
+      return new Promise<Response>((_, reject) => c.signal.addEventListener("abort", () => reject(c.signal.reason)));
+    });
+    await expect(notify(testEnv(), monitorRow(), { kind: "down", since: 0 })).resolves.toBeUndefined();
+    expect(net.to("api.resend.com")).toHaveLength(1);
+    expect(net.to("api.telegram.org")).toHaveLength(1);
+    expect(timeouts).toEqual([8000, 8000, 8000]); // one bounded call per channel
   });
 
   it("escapes monitor fields in the email HTML", async () => {
