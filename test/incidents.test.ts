@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { applyCheck } from "../src/api";
-import { RETENTION_MS, STALE_MS } from "../src/db";
-import { db, ingest, internet, monitorRow, net, rows, runCron, service, testEnv } from "./helpers";
+import { PENDING_SUBSCRIBER_TTL_MS, RETENTION_MS, RETIRED_HIDE_MS, STALE_MS, WATCHDOG_FILL_MS } from "../src/db";
+import { call, db, ingest, internet, monitorRow, net, rows, runCron, service, testEnv } from "./helpers";
 
 type Incident = { id: number; monitor_id: string; started_at: number; resolved_at: number | null; silent: number };
 const incidents = () => rows<Incident>("SELECT * FROM incidents ORDER BY id");
@@ -145,6 +145,138 @@ describe("cron watchdog", () => {
     }
   });
 
+  it("keeps recording downtime while the prober stays silent, without new incidents or alerts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = 20_000 * 86_400_000 + 3_600_000; // 01:00 UTC, so the whole test sits in one UTC day
+      vi.setSystemTime(t0);
+      await ingest([service(true)]);
+      // The prober dies. One cron tick a minute for the next hour.
+      for (let min = 3; min <= 62; min++) {
+        vi.setSystemTime(t0 + min * 60_000);
+        await runCron();
+      }
+      const checks = await rows<{ up: number; source: string }>("SELECT up, source FROM checks ORDER BY id");
+      expect(checks).toHaveLength(61);
+      expect(checks.slice(1).every((c) => c.up === 0 && c.source === "watchdog")).toBe(true);
+      expect(await incidents()).toHaveLength(1);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+
+      // An hour of silence now weighs like an hour, not like one failed check.
+      const s = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(s.monitors[0]).toMatchObject({ up: false, stale: true });
+      expect(s.monitors[0].uptime.d1).toBeLessThan(5);
+
+      // The prober comes back: the incident closes and the monitor is live again.
+      vi.setSystemTime(t0 + 63 * 60_000);
+      await ingest([service(true)]);
+      expect((await incidents())[0].resolved_at).toBe(t0 + 63 * 60_000);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN", "🟢 Torrent recovered"]);
+      const after = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(after.monitors[0]).toMatchObject({ up: true, stale: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fills in at the prober's own rate, so silent time weighs the same as probed time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = 20_000 * 86_400_000 + 3_600_000; // 01:00 UTC
+      // A healthy prober: a check every 30s for 30 minutes (60 up checks).
+      for (let i = 0; i < 60; i++) {
+        vi.setSystemTime(t0 + i * 30_000);
+        await ingest([service(true)]);
+      }
+      // Then silence. The cron ticks once a minute for the next 30 minutes.
+      const died = t0 + 60 * 30_000;
+      for (let min = 1; min <= 30; min++) {
+        vi.setSystemTime(died + min * 60_000);
+        await runCron();
+      }
+      const fill = await rows<{ ts: number }>("SELECT ts FROM checks WHERE source = 'watchdog' ORDER BY id");
+      // Tick 2 opens the incident (1 row); ticks 3..30 add two rows each, 30s apart.
+      expect(fill).toHaveLength(1 + 28 * 2);
+      expect(fill.at(-1)!.ts - fill.at(-2)!.ts).toBe(30_000);
+      expect(fill.at(-1)!.ts).toBe(died + 30 * 60_000);
+      // 30 minutes up, 30 minutes silent: close to 50%, not 67%.
+      await runCron();
+      const s = (await (await call("/api/status")).json()) as { monitors: Array<Record<string, any>> };
+      expect(s.monitors[0].uptime.d1).toBeGreaterThan(48);
+      expect(s.monitors[0].uptime.d1).toBeLessThan(54);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("also fills in when the prober dies while the monitor was already down", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([service(false)]);
+      // Still reporting: nothing for the watchdog to do.
+      vi.setSystemTime(1_000_000 + 60_000);
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(1);
+      vi.setSystemTime(1_000_000 + STALE_MS + 1);
+      await runCron();
+      expect(await rows("SELECT up, source FROM checks ORDER BY id")).toEqual([
+        { up: 0, source: "prober" },
+        { up: 0, source: "watchdog" },
+      ]);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops filling in once the outage is older than the cap (e.g. a monitor removed from the prober)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([service(true)]);
+      vi.setSystemTime(1_000_000 + STALE_MS + 1);
+      await runCron(); // opens the incident
+      // The window is measured from the last check the prober sent.
+      vi.setSystemTime(1_000_000 + WATCHDOG_FILL_MS - 1);
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(3);
+      vi.setSystemTime(1_000_000 + WATCHDOG_FILL_MS + 60_000);
+      await runCron();
+      await runCron();
+      expect(await rows("SELECT id FROM checks")).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failing step doesn't cancel the rest of the tick", async () => {
+    const now = Date.now();
+    await ingest([service(true)]);
+    await db()
+      .prepare("INSERT INTO subscribers (email, status, confirm_token, unsub_token, created_at) VALUES ('old@example.test', 'pending', 'c', 'u', ?)")
+      .bind(now - PENDING_SUBSCRIBER_TTL_MS - 60_000)
+      .run();
+    // A D1 binding whose "latest check" query fails: the watchdog step throws.
+    const real = db();
+    const flaky = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("FROM checks WHERE monitor_id")) throw new Error("D1 unavailable");
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    await runCron(testEnv({ DB: flaky as D1Database }));
+    // The rollup and the prunes still ran.
+    expect(await rows("SELECT total FROM daily_stats")).toEqual([{ total: 1 }]);
+    expect(await rows("SELECT id FROM subscribers")).toEqual([]);
+  });
+
   it("leaves fresh monitors alone", async () => {
     await ingest([service(true)]);
     await runCron();
@@ -174,6 +306,196 @@ describe("cron watchdog", () => {
       expect(await rows("SELECT id FROM checks")).toEqual([]);
       // ...old speedtests and daily_stats older than 90 days are gone, recent ones stay.
       expect(await rows("SELECT ts FROM speedtests")).toEqual([{ ts: now }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("monitors removed from the prober's config", () => {
+  type Status = { overall: string; monitors: Array<{ id: string; up: boolean }>; incidents: Array<Record<string, any>> };
+  const status = async () => (await (await call("/api/status")).json()) as Status;
+  const ids = (s: Status) => s.monitors.map((m) => m.id);
+  const old = service(true, { id: "old-svc", name: "Old Service" });
+
+  /** Both monitors report at t0, then only the internet line keeps reporting. Returns the time old-svc's incident opened. */
+  async function dropOldService(t0: number): Promise<number> {
+    vi.setSystemTime(t0);
+    await ingest([internet(true), old]);
+    const opened = t0 + STALE_MS + 1;
+    vi.setSystemTime(opened);
+    await ingest([internet(true)]);
+    await runCron();
+    return opened;
+  }
+
+  it("is retired after the fill window: incident closed quietly, then left off the page", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const opened = await dropOldService(1_000_000);
+      expect(slackTexts()).toEqual(["🔴 Old Service is DOWN"]);
+      // Until then it is shown as down, like any silent monitor.
+      let s = await status();
+      expect(ids(s)).toEqual(["home-internet", "old-svc"]);
+      expect(s.overall).toBe("partial");
+
+      const retiredAt = opened + WATCHDOG_FILL_MS + 60_000;
+      vi.setSystemTime(retiredAt);
+      await ingest([internet(true)]);
+      await runCron();
+      expect((await incidents()).map((i) => [i.monitor_id, i.resolved_at])).toEqual([["old-svc", retiredAt]]);
+      expect(slackTexts()).toEqual(["🔴 Old Service is DOWN"]); // no "recovered": it didn't
+
+      // No more fill-in rows, and once the last one has aged it is no longer listed.
+      const before = (await rows("SELECT id FROM checks WHERE monitor_id = 'old-svc'")).length;
+      vi.setSystemTime(retiredAt + RETIRED_HIDE_MS + 60_000);
+      await ingest([internet(true)]);
+      await runCron();
+      expect(await rows("SELECT id FROM checks WHERE monitor_id = 'old-svc'")).toHaveLength(before);
+      s = await status();
+      expect(ids(s)).toEqual(["home-internet"]);
+      expect(s.overall).toBe("operational");
+      // Nothing was deleted.
+      expect(await rows("SELECT id FROM monitors ORDER BY id")).toEqual([{ id: "home-internet" }, { id: "old-svc" }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("comes back when reported again, and a still-down return opens a fresh incident", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const opened = await dropOldService(1_000_000);
+      const retiredAt = opened + WATCHDOG_FILL_MS + 60_000;
+      vi.setSystemTime(retiredAt);
+      await ingest([internet(true)]);
+      await runCron();
+      const back = retiredAt + RETIRED_HIDE_MS + 60_000;
+      vi.setSystemTime(back);
+      await ingest([internet(true), { ...old, up: false, latency_ms: null }]);
+      const s = await status();
+      expect(s.monitors.map((m) => [m.id, m.up])).toEqual([["home-internet", true], ["old-svc", false]]);
+      const inc = await incidents();
+      expect(inc).toHaveLength(2);
+      expect(inc[1]).toMatchObject({ monitor_id: "old-svc", started_at: back, resolved_at: null });
+      expect(slackTexts()).toEqual(["🔴 Old Service is DOWN", "🔴 Old Service is DOWN"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a removed internet monitor stops silencing service alerts once retired", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // The line is renamed in the prober config: "home-internet" is no longer reported.
+      const line2 = internet(true, { id: "line-2", name: "Line 2" });
+      vi.setSystemTime(1_000_000);
+      await ingest([internet(true), line2, service(true)]);
+      const opened = 1_000_000 + STALE_MS + 1;
+      vi.setSystemTime(opened);
+      await ingest([line2, service(true)]);
+      await runCron();
+      const retiredAt = opened + WATCHDOG_FILL_MS + 60_000;
+      vi.setSystemTime(retiredAt);
+      await ingest([line2, service(true)]);
+      await runCron();
+      net.reset();
+      vi.spyOn(globalThis, "fetch").mockImplementation(net.handler);
+      await ingest([line2, service(false)]);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+      expect((await incidents()).at(-1)).toMatchObject({ monitor_id: "torrent", silent: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stays hidden while the prober itself is briefly quiet", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const opened = await dropOldService(1_000_000);
+      const retiredAt = opened + WATCHDOG_FILL_MS + 60_000;
+      vi.setSystemTime(retiredAt);
+      await ingest([internet(true)]);
+      await runCron();
+      // An hour and a bit later the prober has been quiet for a few minutes.
+      vi.setSystemTime(retiredAt + RETIRED_HIDE_MS + 10 * 60_000);
+      await runCron();
+      const s = await status();
+      expect(s.monitors.map((m) => [m.id, m.up])).toEqual([["home-internet", false]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a long real outage is not retired just because the prober paused", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // The service has been down, and reported down, for eight days.
+      const t0 = 1_000_000;
+      vi.setSystemTime(t0);
+      await ingest([internet(true), service(false)]);
+      const later = t0 + WATCHDOG_FILL_MS + 86_400_000;
+      vi.setSystemTime(later);
+      await ingest([internet(true), service(false)]);
+      // The prober pauses for three minutes; only the internet line has reported again so far.
+      vi.setSystemTime(later + 3 * 60_000);
+      await ingest([internet(true)]);
+      await runCron();
+      const inc = await incidents();
+      expect(inc).toHaveLength(1);
+      expect(inc[0]).toMatchObject({ monitor_id: "torrent", started_at: t0, resolved_at: null });
+      // The pause is recorded as downtime, measured from the prober's last check.
+      expect(await rows("SELECT id FROM checks WHERE source = 'watchdog'")).toHaveLength(1);
+      expect(ids(await status())).toEqual(["home-internet", "torrent"]);
+      expect(slackTexts()).toEqual(["🔴 Torrent is DOWN"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the watchdog acts on the newest check, not on an earlier snapshot", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([internet(true), service(true)]);
+      const tick = 1_000_000 + STALE_MS + 1;
+      vi.setSystemTime(tick);
+      // While the cron is busy alerting for the internet line, a late heartbeat lands.
+      let landed = false;
+      net.overrides.push(async (c) => {
+        if (!landed && new URL(c.url).host === "slack.com") {
+          landed = true;
+          await db()
+            .prepare("INSERT INTO checks (monitor_id, ts, up, latency_ms, source) VALUES ('torrent', ?, 1, 80, 'prober')")
+            .bind(tick)
+            .run();
+        }
+        return undefined;
+      });
+      await runCron();
+      expect(landed).toBe(true);
+      expect((await incidents()).map((i) => i.monitor_id)).toEqual(["home-internet"]);
+      expect(await rows("SELECT id FROM checks WHERE monitor_id = 'torrent' AND source = 'watchdog'")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never retires anything while the whole prober is dead", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      await ingest([internet(true), service(true)]);
+      const opened = 1_000_000 + STALE_MS + 1;
+      vi.setSystemTime(opened);
+      await runCron();
+      vi.setSystemTime(opened + WATCHDOG_FILL_MS + RETIRED_HIDE_MS + 3_600_000);
+      await runCron();
+      await runCron();
+      expect((await incidents()).every((i) => i.resolved_at === null)).toBe(true);
+      const s = await status();
+      expect(ids(s)).toEqual(["home-internet", "torrent"]);
+      expect(s.overall).toBe("major");
     } finally {
       vi.useRealTimers();
     }

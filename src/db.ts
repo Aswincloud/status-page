@@ -59,6 +59,17 @@ export interface IncomingCheck {
 
 // How long without a fresh check before a monitor is considered stale/down.
 export const STALE_MS = 120_000; // 2 minutes
+// While the prober stays silent the cron watchdog keeps recording "down" checks
+// at the prober's own rate, so uptime figures count the whole gap (see watchdog() in
+// index.ts). It stops this long after the outage began: a monitor that was
+// removed from the prober's config must not collect rows forever. If the prober
+// is alive at that point, the monitor's incident is closed too (it is retired).
+export const WATCHDOG_FILL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+// A monitor the prober no longer reports, while the prober itself is alive and
+// reporting others, has been removed from its config (or renamed). Once the
+// watchdog has stopped recording for it, /api/status leaves it out after this
+// long. Nothing is deleted, and it is back the moment it is reported again.
+export const RETIRED_HIDE_MS = 60 * 60 * 1000; // 1 hour after the last recorded row
 // How long raw checks are retained.
 export const RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 // How many UTC days of aggregated history daily_stats keeps (drives the bar).
@@ -104,6 +115,31 @@ export async function insertCheck(
     .run();
 }
 
+// How many checks a minute the prober was sending for this monitor in the
+// `windowMs` before `before`. Used by the watchdog to record a silence at the
+// prober's own rate. An index range read of a few dozen rows. `before` is the
+// time of the last prober check and is included.
+export async function proberChecksPerMinute(
+  db: D1Database,
+  monitorId: string,
+  before: number,
+  windowMs = 10 * 60_000,
+): Promise<number> {
+  const row = await db
+    .prepare(`SELECT COUNT(*) AS n FROM checks WHERE monitor_id = ? AND ts > ? AND ts <= ? AND source = 'prober'`)
+    .bind(monitorId, before - windowMs, before)
+    .first<{ n: number }>();
+  return ((row?.n ?? 0) * 60_000) / windowMs;
+}
+
+// Record `count` watchdog "down" checks spread evenly over the minute ending at `now`.
+export async function insertWatchdogFill(db: D1Database, monitorId: string, now: number, count: number): Promise<void> {
+  const stmt = db.prepare(`INSERT INTO checks (monitor_id, ts, up, latency_ms, source) VALUES (?, ?, 0, NULL, 'watchdog')`);
+  const gap = 60_000 / count;
+  // Oldest first, so the newest row (ts = now) also has the highest id.
+  await db.batch(Array.from({ length: count }, (_, i) => stmt.bind(monitorId, Math.round(now - (count - 1 - i) * gap))));
+}
+
 export async function listMonitors(db: D1Database): Promise<MonitorRow[]> {
   const { results } = await db
     .prepare(
@@ -114,15 +150,42 @@ export async function listMonitors(db: D1Database): Promise<MonitorRow[]> {
   return results ?? [];
 }
 
+export interface LatestCheck {
+  ts: number;
+  up: number;
+  latency_ms: number | null;
+  source: string; // 'prober' | 'watchdog'
+}
+
 // Most recent check for a monitor (null if none yet).
-export async function latestCheck(
-  db: D1Database,
-  monitorId: string,
-): Promise<{ ts: number; up: number; latency_ms: number | null } | null> {
+export async function latestCheck(db: D1Database, monitorId: string): Promise<LatestCheck | null> {
   return await db
-    .prepare(`SELECT ts, up, latency_ms FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT 1`)
+    .prepare(`SELECT ts, up, latency_ms, source FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT 1`)
     .bind(monitorId)
-    .first<{ ts: number; up: number; latency_ms: number | null }>();
+    .first<LatestCheck>();
+}
+
+// Has the prober gone quiet for this monitor? True when there is no check, the
+// newest one is older than STALE_MS, or the newest one was written by the cron
+// watchdog (which only writes while the prober is silent).
+export function proberSilent(last: LatestCheck | null, now: number): boolean {
+  return !last || last.source === "watchdog" || now - last.ts > STALE_MS;
+}
+
+// Is this monitor retired, i.e. gone from the prober's config? The watchdog
+// retires a monitor by closing its incident (only while the prober is alive and
+// reporting others); after that it records nothing more, so the newest row ages.
+// A monitor that is merely down because the whole prober died keeps its open
+// incident and is never hidden, however long that lasts. One that has no checks
+// at all is hidden only while the prober is reporting other monitors.
+export function monitorRetired(
+  last: LatestCheck | null,
+  now: number,
+  proberAlive: boolean,
+  hasOpenIncident: boolean,
+): boolean {
+  if (hasOpenIncident || !proberSilent(last, now)) return false;
+  return last ? now - last.ts > RETIRED_HIDE_MS : proberAlive;
 }
 
 // The currently-open incident for a monitor, if any.
@@ -275,6 +338,26 @@ export async function setControl(db: D1Database, key: string, value: string): Pr
     .prepare(`INSERT INTO control (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`)
     .bind(key, value)
     .run();
+}
+
+// Add one to a per-UTC-day counter and return the new count. The value is
+// stored as "<day>:<count>" under a single key, and the bump is one statement,
+// so concurrent requests can't both read the same count.
+export async function bumpDailyCounter(db: D1Database, key: string, now: number): Promise<number> {
+  const day = String(Math.floor(now / DAY_MS));
+  const row = await db
+    .prepare(
+      `INSERT INTO control (k, v) VALUES (?1, ?2 || ':1')
+       ON CONFLICT(k) DO UPDATE SET v = CASE
+         WHEN substr(v, 1, length(?2) + 1) = ?2 || ':'
+           THEN ?2 || ':' || (CAST(substr(v, length(?2) + 2) AS INTEGER) + 1)
+         ELSE ?2 || ':1'
+       END
+       RETURNING v`,
+    )
+    .bind(key, day)
+    .first<{ v: string }>();
+  return Number(row?.v.slice(day.length + 1)) || 1;
 }
 
 // ---- subscribers (low-speed email alerts; double opt-in) ----

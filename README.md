@@ -47,7 +47,7 @@ home and pushes heartbeats in.
 |---|---|
 | 🌐 **Home internet is down** | The direct TCP check to the home line fails → pushes `down` → recorded, incident opened, alerts fire. Services behind it show *Unreachable* and don't send their own alerts. |
 | 🧩 **One service is down** (line fine) | That service's check fails → banner shows *partial*, the service alerts on its own. |
-| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage. No silent green. |
+| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage, then keeps recording "down" checks at the prober's usual rate until it is back (for up to 7 days), so the uptime figures cover the whole gap. No silent green. |
 
 ### Internet vs services
 
@@ -84,10 +84,11 @@ straight away (one connection per cycle). Only a possible flip triggers the 5-sa
 - **Internet speed graph** — real download/upload Mbps over time (current · avg · peak),
   measured **at home** by a separate speed agent so it reflects your actual connection
 - **Incident timeline** — ongoing + resolved, with durations
+- **Incident feed** — the same incidents as Atom at `/api/feed.xml`, for feed readers
 - **On-demand "Test now"** — owner-only button triggers a speed test instantly over a
-  WebSocket push; gated by Google sign-in (`OWNER_EMAIL` allow-list)
+  WebSocket push; gated by owner sign-in (`OWNER_EMAIL` allow-list)
 - **Alerts** on every down/recovery — **Email (Resend)**, **Slack**, and **Telegram**, each independent
-- **Dark / light theme** toggle · fully responsive · **zero frontend dependencies**
+- **Dark / light theme** — follows the system setting until you use the toggle · fully responsive · charts read by touch · **zero frontend dependencies**
 - **Config-driven** — add a monitor by editing one JSON file; the page auto-discovers it
 
 Supported check types: `http` · `tcp` · `ping`.
@@ -105,10 +106,11 @@ src/
   api.ts           /api/ingest (auth) + /api/status (edge-cached JSON)
   db.ts            D1 helpers + Env types + tunables (STALE_MS, RETENTION_MS)
   stats.ts         uptime %, 90-day buckets, latency series, incidents
+  feed.ts          /api/feed.xml — recent incidents as an Atom feed (edge-cached)
   alerts.ts        email / Slack / Telegram — each activates only when its secrets exist
-  auth.ts          Google OIDC sign-in + signed session cookie (WebCrypto)
+  auth.ts          sign-in through the central OAuth broker + signed session cookie
   agent-link.ts    Durable Object holding the speed agent's WebSocket (on-demand push)
-public/            The status page — index.html · styles.css · app.js
+public/            The status page — index.html · styles.css · app.js · theme.js
 prober/            Docker prober — reachability checks (runs OUTSIDE home)
 speedagent/        Docker speed agent — Ookla speed tests (runs AT home)
 ```
@@ -191,27 +193,42 @@ the next section.
 An owner-only button in the speed panel triggers a test immediately: the Worker
 pushes `{cmd:'run'}` down the agent's WebSocket → the agent runs a test → the result
 appears in ~30s. A server-side **2-minute cooldown** prevents abuse. The page itself
-stays fully public; only the *action* is gated — **by Google sign-in**:
+stays fully public; only the *action* is gated — **by owner sign-in**:
 
 | Method | How it works |
 |---|---|
-| **Sign in** (UI) | The **Sign in** button (top-right) → *Sign in with Google*. Only an address in `OWNER_EMAIL` is accepted; sets a signed session cookie. The button then reads **Sign out**. |
+| **Sign in** (UI) | The **Sign in** button (top-right) sends you to the central OAuth broker, which signs you in with one of its providers (Google, GitHub, Microsoft — whichever are set up for this site) and relays the verified email back. Only an address allowed by the access policy is accepted; that sets a signed session cookie and the button then reads **Sign out**. |
 | **Control token** | Server-side fallback for curl/cron only — send `Authorization: Bearer <CONTROL_TOKEN>` to `/api/request-test`. Not exposed in the UI. |
 
-Secrets (all Cloudflare Worker secrets, never in the repo):
+This Worker holds no OAuth client of its own. It needs the broker's address, the
+per-site secret it shares with the broker, and a key for its own session cookie
+(all Cloudflare Worker secrets, never in the repo):
 
 ```bash
+npx wrangler secret put AUTH_BROKER_URL    # the broker's origin, e.g. https://auth.example.com
+npx wrangler secret put RELAY_SECRET       # per-site secret shared with the broker (verifies its reply)
 npx wrangler secret put SESSION_SECRET     # HMAC key for the session cookie
 npx wrangler secret put OWNER_EMAIL        # comma-separated allow-list: a@x.com,b@gmail.com
-npx wrangler secret put GOOGLE_CLIENT_ID
-npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put CONTROL_TOKEN      # optional — server-side curl/cron fallback
 ```
 
-For Google sign-in, create an OAuth **Web application** client and set its redirect
-URI to `https://status.aswincloud.com/api/auth/callback` (scopes `openid email`).
-`OWNER_EMAIL` is a comma-separated allow-list, so more than one Google account can be
-an owner. A failed callback (wrong account, expired state) redirects back to the page
+The site is registered with the broker as `status`, with
+`https://status.aswincloud.com/api/auth/callback` as its return URL. Sign-in stays
+switched off (`/api/auth/login` answers 503) until `AUTH_BROKER_URL`,
+`RELAY_SECRET` and `SESSION_SECRET` are all set.
+
+Who may sign in is set by `ACCESS_MODE`:
+
+| `ACCESS_MODE` | Who is accepted |
+|---|---|
+| `owners` (default) | Only addresses in `OWNER_EMAIL`. An empty list means nobody. |
+| `domain` | Any address at a domain listed in `ACCESS_DOMAINS` (comma-separated), plus the addresses in `OWNER_EMAIL`. |
+| `public` | Any verified address. |
+
+Everyone who is allowed to sign in gets the owner controls (Test now, the alert
+threshold), so keep the default unless you mean to share them.
+
+A failed callback (wrong account, expired state) redirects back to the page
 with a dismissible banner + *Try another account* — never a dead-end error page.
 
 ---
@@ -246,7 +263,11 @@ Edit `prober/config.json`, then `docker compose restart`. The new card appears a
 > would ignore, and a monitor whose check errors is reported down without affecting the others.
 > `ping`/`tcp` to LAN addresses require the prober to have a network route to them.
 > `group` defaults to `service`; `display` (optional) replaces `type · target` on the page.
-> To delete a monitor's history immediately:
+> **Removing a monitor:** delete it from `config.json` and restart. It shows as down (and
+> alerts once) because the Worker can't tell "removed" from "broken" straight away; after
+> 7 days of silence, while the prober keeps reporting the others, its incident is closed
+> and it drops off the page. Its history stays in D1 and it returns if reported again.
+> To delete a monitor and its history immediately:
 > `npx wrangler d1 execute status-db --remote --command "DELETE FROM monitors WHERE id='jellyfin'; DELETE FROM checks WHERE monitor_id='jellyfin';"`
 
 ---
@@ -313,7 +334,7 @@ against a local HTTP server) and `npm run test:e2e` (Playwright against `wrangle
 
 - Fits comfortably in Cloudflare's **free tier** (Workers + D1 + cron).
 - Raw checks are pruned after **90 days**; uptime % and the day-bar use indexed
-  aggregates, and `/api/status` is **edge-cached ~15s** so page loads never re-scan.
+  aggregates, and `/api/status` is **edge-cached for 2 minutes** so page loads never re-scan.
 - Tunables: `STALE_MS` (2 min) and `RETENTION_MS` (90 d) in `src/db.ts`; check
   interval in `prober/config.json` (`intervalSeconds`).
 - Secrets (`INGEST_TOKEN`, alert credentials) are **Cloudflare Worker secrets** — never committed.

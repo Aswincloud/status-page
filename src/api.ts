@@ -4,10 +4,13 @@ import {
   Env,
   IncomingCheck,
   IncomingSpeedtest,
+  LatestCheck,
   MonitorGroup,
   MonitorRow,
-  STALE_MS,
+  monitorRetired,
+  proberSilent,
   activateSubscriber,
+  bumpDailyCounter,
   confirmSubscriber,
   countPendingSince,
   getControl,
@@ -70,15 +73,22 @@ export async function applyCheck(
 
   const wasUp = prev ? prev.up === 1 : true; // assume up before first data point
   const isService = monitor.grp !== "internet";
-  if (wasUp && !up) {
-    // up → down: open an incident (guard against duplicates).
+  if (!up) {
     const existing = await openIncident(env.DB, monitor.id);
     if (!existing) {
+      // up → down: open an incident. Also covers "already down, but no incident
+      // is open": a monitor that was retired while down (its incident closed by
+      // the watchdog) and is now being reported again, still down.
       const silent = isService && (await internetDown(env.DB));
       await startIncident(env.DB, monitor.id, ts, silent);
       if (!silent) await notify(env, monitor, { kind: "down", since: ts });
+    } else if (!wasUp && isService && existing.silent && !(await internetDown(env.DB))) {
+      // still down: it was silenced by an internet outage that has since ended,
+      // so the service is genuinely broken on its own — alert now.
+      await markIncidentLoud(env.DB, existing.id);
+      await notify(env, monitor, { kind: "down", since: existing.started_at });
     }
-  } else if (!wasUp && up) {
+  } else if (!wasUp) {
     // down → up: resolve the open incident.
     const existing = await openIncident(env.DB, monitor.id);
     if (existing) {
@@ -90,14 +100,6 @@ export async function applyCheck(
           durationMs: ts - existing.started_at,
         });
       }
-    }
-  } else if (!up && isService) {
-    // still down: if it was silenced by an internet outage that has since ended,
-    // the service is genuinely broken on its own — alert now.
-    const existing = await openIncident(env.DB, monitor.id);
-    if (existing?.silent && !(await internetDown(env.DB))) {
-      await markIncidentLoud(env.DB, existing.id);
-      await notify(env, monitor, { kind: "down", since: existing.started_at });
     }
   }
 }
@@ -197,14 +199,23 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
 
 // ---- low-speed email subscriptions (public, double opt-in) -------------------
 
-// Shape check for an address: something@domain.tld, no whitespace, one "@".
-// Plain string operations in linear time (the previous regex could backtrack
-// polynomially on crafted input).
+// Shape check for an address: something@domain.tld, one "@", and none of the
+// characters that mean something else in an address header. Plain string
+// operations in linear time (the previous regex could backtrack polynomially on
+// crafted input).
 const MAX_EMAIL_LEN = 254;
+// Whitespace and control characters, plus the RFC 5322 "specials" that build
+// display names, groups and lists ("name<addr>", "a,b"). Mail providers parse
+// those forms, so accepting them would let one mailbox be written many ways,
+// each counted as a different subscriber.
+const EMAIL_FORBIDDEN = '<>()[],;:"\\';
 function looksLikeEmail(v: string): boolean {
   if (v.length === 0 || v.length > MAX_EMAIL_LEN) return false;
   for (let i = 0; i < v.length; i++) {
-    if (v[i].trim() === "") return false; // any whitespace character
+    const code = v.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false; // control characters and space
+    if (v[i].trim() === "") return false; // any other whitespace character
+    if (EMAIL_FORBIDDEN.includes(v[i])) return false;
   }
   const at = v.indexOf("@");
   if (at <= 0 || at !== v.lastIndexOf("@")) return false;
@@ -219,6 +230,10 @@ const SUBSCRIBE_MAX_PER_WINDOW = 5; // max new pending subscribes per window (an
 // for one (not yet confirmed) address re-sent the email every time, so the form
 // could be used to flood someone else's inbox within the global limit above.
 export const CONFIRM_RESEND_GAP_MS = 5 * 60_000;
+// Ceiling on confirmation emails per UTC day, across all addresses. The sign-up
+// form is public and shares its email account (and that account's sending
+// quota) with the outage alerts, so it must not be able to use the quota up.
+export const CONFIRM_DAILY_MAX = 40;
 
 const randToken = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -320,6 +335,9 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
   if (recent >= SUBSCRIBE_MAX_PER_WINDOW) {
     return json({ error: "rate_limited" }, { status: 429 });
   }
+  if ((await bumpDailyCounter(env.DB, "confirm_mails", now)) > CONFIRM_DAILY_MAX) {
+    return json({ error: "rate_limited" }, { status: 429 });
+  }
 
   // Always mint a fresh confirm token; keep the existing unsub token if any so a
   // prior unsubscribe link (e.g. from an earlier active stint) stays meaningful.
@@ -410,7 +428,7 @@ function bearer(req: Request): string {
 }
 
 // Decide whether a request is allowed to trigger an action. Two ways in:
-//   1. signed Google session cookie (owner)  — the normal path (sign-in button)
+//   1. signed session cookie (owner)         — the normal path (sign-in button)
 //   2. legacy CONTROL_TOKEN bearer           — server-side fallback (curl/cron)
 async function authorize(
   req: Request,
@@ -490,7 +508,7 @@ export async function handleAgentWs(req: Request, env: Env): Promise<Response> {
   return agentLink(env).fetch("https://do/connect", req);
 }
 
-// GET /api/status — public snapshot the page polls. Cached ~15s at the edge.
+// GET /api/status — public snapshot the page polls. Cached 120s at the edge.
 export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const cache = caches.default;
   const cacheKey = new Request(new URL("/api/status", req.url).toString(), { method: "GET" });
@@ -500,10 +518,20 @@ export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext
   const now = Date.now();
   const monitors = await listMonitors(env.DB);
 
+  const lasts = new Map<string, LatestCheck | null>();
+  for (const m of monitors) lasts.set(m.id, await latestCheck(env.DB, m.id));
+  const proberAlive = monitors.some((m) => !proberSilent(lasts.get(m.id) ?? null, now));
+
   const out = [];
   for (const m of monitors) {
-    const last = await latestCheck(env.DB, m.id);
-    const stale = !last || now - last.ts > STALE_MS;
+    const last = lasts.get(m.id) ?? null;
+    // Removed from the prober's config: not listed, and not part of the headline.
+    // (Only a monitor with no recent row can be retired, so the incident lookup
+    // is skipped for every monitor that is reporting normally.)
+    if (monitorRetired(last, now, proberAlive, false) && !(await openIncident(env.DB, m.id))) continue;
+    // Stale = the prober has gone quiet (nothing recent, or only the cron
+    // watchdog's fill-in rows since).
+    const stale = proberSilent(last, now);
     // Effective current state: down if stale (covers a dead prober) or last was down.
     const currentUp = last ? last.up === 1 && !stale : false;
     const [u24, u7, u30, buckets, spark] = await Promise.all([
