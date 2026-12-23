@@ -23,6 +23,6 @@
     "wrangler": "^4.176.0"
   },
   "dependencies": {
-    "@aswincloud/auth": "^0.6.0"
+    "@aswincloud/auth": "^0.7.0"
   }
 }
