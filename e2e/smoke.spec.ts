@@ -293,13 +293,12 @@ test("UI: the sign-in provider menu works from the keyboard", async ({ page }) =
   await page.goto("/");
   const btn = page.locator("#signin");
   const items = page.locator("#provider-menu [role=menuitem]");
-  await expect(btn).toHaveAttribute("aria-haspopup", "menu");
-  await expect(btn).toHaveAttribute("aria-expanded", "false");
 
   // Opening moves focus into the menu (it sits at the end of the document).
   await btn.focus();
   await page.keyboard.press("Enter");
   await expect(items).toHaveText(["Continue with Google", "Continue with GitHub", "Continue with Microsoft"]);
+  await expect(btn).toHaveAttribute("aria-haspopup", "menu");
   await expect(btn).toHaveAttribute("aria-expanded", "true");
   await expect(items.nth(0)).toBeFocused();
   await page.keyboard.press("ArrowDown");

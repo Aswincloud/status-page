@@ -78,14 +78,6 @@
     btn.textContent = canTest ? "Sign out" : "Sign in";
     btn.classList.toggle("active", canTest);
     btn.title = canTest ? "Signed in as owner — click to sign out" : "Sign in (owner)";
-    // Signed out, the button may open the provider menu.
-    if (canTest) {
-      btn.removeAttribute("aria-haspopup");
-      btn.removeAttribute("aria-expanded");
-    } else {
-      btn.setAttribute("aria-haspopup", "menu");
-      if (!btn.hasAttribute("aria-expanded")) btn.setAttribute("aria-expanded", "false");
-    }
   }
 
   // Which IdPs to offer, fetched lazily from the broker on first sign-in click and
@@ -144,6 +136,9 @@
     menu.style.top = `${Math.round(r.bottom + window.scrollY + 6)}px`;
     menu.style.right = `${Math.round(document.documentElement.clientWidth - r.right)}px`;
     document.body.appendChild(menu);
+    // Announced as a menu button only once there is a menu: with a single
+    // provider the button goes straight to sign-in and never opens one.
+    anchor.setAttribute("aria-haspopup", "menu");
     anchor.setAttribute("aria-expanded", "true");
     const items = [...menu.querySelectorAll("a")];
     items[0].focus();
