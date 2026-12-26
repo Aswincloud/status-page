@@ -285,3 +285,42 @@ test("UI: charts place samples at their real time, so a gap in the data shows as
   await expect(page.locator("#monitors .daybar-legend span").first()).toHaveText(/Jan 1/);
   await expect(page.locator("#monitors .day").first()).toHaveAttribute("data-tip", /^Jan 1 /);
 });
+
+test("UI: the sign-in provider menu works from the keyboard", async ({ page }) => {
+  await page.route("**/api/auth/providers", (route) =>
+    route.fulfill({ json: { providers: [{ id: "google", name: "Google" }, { id: "github", name: "GitHub" }, { id: "microsoft", name: "Microsoft" }] } }),
+  );
+  await page.goto("/");
+  const btn = page.locator("#signin");
+  const items = page.locator("#provider-menu [role=menuitem]");
+  await expect(btn).toHaveAttribute("aria-haspopup", "menu");
+  await expect(btn).toHaveAttribute("aria-expanded", "false");
+
+  // Opening moves focus into the menu (it sits at the end of the document).
+  await btn.focus();
+  await page.keyboard.press("Enter");
+  await expect(items).toHaveText(["Continue with Google", "Continue with GitHub", "Continue with Microsoft"]);
+  await expect(btn).toHaveAttribute("aria-expanded", "true");
+  await expect(items.nth(0)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(items.nth(1)).toBeFocused();
+  await expect(items.nth(1)).toHaveAttribute("href", "/api/auth/login?provider=github");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await expect(items.nth(2)).toBeFocused();
+
+  // Escape closes it and hands focus back to the button.
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#provider-menu")).toHaveCount(0);
+  await expect(btn).toBeFocused();
+  await expect(btn).toHaveAttribute("aria-expanded", "false");
+
+  // With the mouse: the button toggles, and a click elsewhere closes.
+  await btn.click();
+  await expect(page.locator("#provider-menu")).toHaveCount(1);
+  await btn.click();
+  await expect(page.locator("#provider-menu")).toHaveCount(0);
+  await btn.click();
+  await page.locator("#overall-title").click();
+  await expect(page.locator("#provider-menu")).toHaveCount(0);
+});

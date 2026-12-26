@@ -78,6 +78,14 @@
     btn.textContent = canTest ? "Sign out" : "Sign in";
     btn.classList.toggle("active", canTest);
     btn.title = canTest ? "Signed in as owner — click to sign out" : "Sign in (owner)";
+    // Signed out, the button may open the provider menu.
+    if (canTest) {
+      btn.removeAttribute("aria-haspopup");
+      btn.removeAttribute("aria-expanded");
+    } else {
+      btn.setAttribute("aria-haspopup", "menu");
+      if (!btn.hasAttribute("aria-expanded")) btn.setAttribute("aria-expanded", "false");
+    }
   }
 
   // Which IdPs to offer, fetched lazily from the broker on first sign-in click and
@@ -104,6 +112,8 @@
       return;
     }
     e.stopPropagation();
+    // A second press on the button closes the open menu.
+    if ($("#provider-menu")) return closeProviderMenu();
     const providers = await getProviders();
     if (providers.length === 1) {
       window.location.href = `/api/auth/login?provider=${encodeURIComponent(providers[0].id)}`;
@@ -112,12 +122,16 @@
     openProviderMenu($("#signin"), providers);
   });
 
+  // The menu is appended at the end of <body>, far from the button in tab
+  // order, so focus is moved into it on open and handed back on close: with
+  // the keyboard it works like a menu button (arrows, Home/End, Escape).
   function openProviderMenu(anchor, providers) {
     closeProviderMenu();
     const menu = document.createElement("div");
     menu.className = "provider-menu";
     menu.id = "provider-menu";
     menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Sign in with");
     for (const p of providers) {
       const a = document.createElement("a");
       a.className = "provider-item";
@@ -128,19 +142,41 @@
     }
     const r = anchor.getBoundingClientRect();
     menu.style.top = `${Math.round(r.bottom + window.scrollY + 6)}px`;
-    menu.style.right = `${Math.round(window.innerWidth - r.right)}px`;
+    menu.style.right = `${Math.round(document.documentElement.clientWidth - r.right)}px`;
     document.body.appendChild(menu);
+    anchor.setAttribute("aria-expanded", "true");
+    const items = [...menu.querySelectorAll("a")];
+    items[0].focus();
+    menu.addEventListener("keydown", (e) => {
+      const i = items.indexOf(document.activeElement);
+      let next = null;
+      if (e.key === "ArrowDown") next = items[(i + 1) % items.length];
+      else if (e.key === "ArrowUp") next = items[(i - 1 + items.length) % items.length];
+      else if (e.key === "Home") next = items[0];
+      else if (e.key === "End") next = items[items.length - 1];
+      else if (e.key === "Tab") closeProviderMenu(true); // leaving the menu closes it
+      if (!next) return;
+      e.preventDefault();
+      next.focus();
+    });
     // Defer wiring the outside-click so this same click doesn't immediately close it.
     setTimeout(() => {
-      document.addEventListener("click", closeProviderMenu, { once: true });
+      document.addEventListener("click", onProviderMenuOutside);
       document.addEventListener("keydown", onProviderMenuEsc);
     }, 0);
   }
-  function onProviderMenuEsc(e) { if (e.key === "Escape") closeProviderMenu(); }
-  function closeProviderMenu() {
+  function onProviderMenuOutside() { closeProviderMenu(); }
+  function onProviderMenuEsc(e) { if (e.key === "Escape") closeProviderMenu(true); }
+  function closeProviderMenu(returnFocus) {
     const m = $("#provider-menu");
-    if (m) m.remove();
+    document.removeEventListener("click", onProviderMenuOutside);
     document.removeEventListener("keydown", onProviderMenuEsc);
+    if (!m) return;
+    const hadFocus = m.contains(document.activeElement);
+    m.remove();
+    const btn = $("#signin");
+    btn.setAttribute("aria-expanded", "false");
+    if (returnFocus === true && hadFocus) btn.focus();
   }
 
   // ---- low-speed email subscription ----
