@@ -64,8 +64,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     });
   }
 
-  if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env);
-  if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env);
+  if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env, ctx);
+  if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env, ctx);
   if (p === "/api/agent-ws") return handleAgentWs(req, env);
   if (p === "/api/can-test" && req.method === "GET") return handleCanTest(req, env);
   if (p === "/api/control-check" && req.method === "POST") return handleControlCheck(req, env);

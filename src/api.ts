@@ -31,7 +31,7 @@ import {
   upsertMonitor,
   upsertPendingSubscriber,
 } from "./db";
-import { liveSpeedThreshold, notify, notifyLowSpeed, sendConfirmEmail, sendWelcomeEmail } from "./alerts";
+import { type AlertEvent, liveSpeedThreshold, notify, notifyLowSpeed, sendConfirmEmail, sendWelcomeEmail } from "./alerts";
 import { constantTimeEqualString } from "@aswincloud/auth";
 import { getSession, ssoConfigured } from "./auth";
 import {
@@ -60,6 +60,10 @@ const json = (data: unknown, init?: ResponseInit) =>
 // A service that drops while the home internet is down is a symptom, not news:
 // its incident is opened `silent` (no alerts either way). If it's still down once
 // the internet is back, it's a real service outage, so it's promoted and alerted.
+//
+// Alerts are sent before returning unless `defer` is given: then each one is
+// handed over as a function to run later, once the caller has finished its own
+// writes (see handleIngest).
 export async function applyCheck(
   env: Env,
   monitor: MonitorRow,
@@ -67,7 +71,13 @@ export async function applyCheck(
   latencyMs: number | null,
   ts: number,
   source: "prober" | "watchdog",
+  defer?: (send: () => Promise<void>) => void,
 ): Promise<void> {
+  const alert = async (ev: AlertEvent) => {
+    const send = () => notify(env, monitor, ev);
+    if (defer) defer(send);
+    else await send();
+  };
   const prev = await latestCheck(env.DB, monitor.id);
   await insertCheck(env.DB, monitor.id, ts, up, latencyMs, source);
 
@@ -85,19 +95,19 @@ export async function applyCheck(
       const silent = isService && (await internetDown(env.DB));
       // Only the request that really opened it alerts (see startIncident).
       const opened = await startIncident(env.DB, monitor.id, ts, silent);
-      if (opened && !silent) await notify(env, monitor, { kind: "down", since: ts, noData });
+      if (opened && !silent) await alert({ kind: "down", since: ts, noData });
     } else if (!wasUp && isService && existing.silent && !(await internetDown(env.DB))) {
       // still down: it was silenced by an internet outage that has since ended,
       // so the service is genuinely broken on its own — alert now.
       if (await markIncidentLoud(env.DB, existing.id)) {
-        await notify(env, monitor, { kind: "down", since: existing.started_at, noData });
+        await alert({ kind: "down", since: existing.started_at, noData });
       }
     }
   } else if (!wasUp) {
     // down → up: resolve the open incident.
     const existing = await openIncident(env.DB, monitor.id);
     if (existing && (await resolveIncidents(env.DB, monitor.id, ts)) && !existing.silent) {
-      await notify(env, monitor, {
+      await alert({
         kind: "recovered",
         since: existing.started_at,
         durationMs: ts - existing.started_at,
@@ -119,7 +129,7 @@ const validNumber = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= MAX_REASONABLE;
 
 // POST /api/ingest — authenticated batch heartbeat from the prober.
-export async function handleIngest(req: Request, env: Env): Promise<Response> {
+export async function handleIngest(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const auth = req.headers.get("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!env.INGEST_TOKEN || !constantTimeEqualString(token, env.INGEST_TOKEN)) {
@@ -139,6 +149,11 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   let accepted = 0;
+  // Alerts wait until every check in the batch is recorded, and then go out in
+  // the background. Sent inline, one slow provider (up to SEND_TIMEOUT_MS per
+  // alert) held up the checks behind it and the reply itself, and the prober
+  // gives up on a push after 15s: the rest of the batch could go unrecorded.
+  const alerts: Array<() => Promise<void>> = [];
   const groupOf = (c: IncomingCheck): MonitorGroup => (c?.group === "internet" ? "internet" : "service");
   // Internet monitors first, so services in the same batch see the fresh line state.
   const checks = [...incoming].sort((a, b) => Number(groupOf(b) === "internet") - Number(groupOf(a) === "internet"));
@@ -160,14 +175,15 @@ export async function handleIngest(req: Request, env: Env): Promise<Response> {
     };
     await upsertMonitor(env.DB, monitor, now);
     const latency = validNumber(c.latency_ms) ? Math.round(c.latency_ms) : null;
-    await applyCheck(env, monitor, c.up, latency, now, "prober");
+    await applyCheck(env, monitor, c.up, latency, now, "prober", (send) => alerts.push(send));
     accepted++;
   }
+  if (alerts.length) ctx.waitUntil(Promise.allSettled(alerts.map((send) => send())));
   return json({ ok: true, accepted });
 }
 
 // POST /api/speedtest — authenticated speed sample from the home speed agent.
-export async function handleSpeedtest(req: Request, env: Env): Promise<Response> {
+export async function handleSpeedtest(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const auth = req.headers.get("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!env.INGEST_TOKEN || !constantTimeEqualString(token, env.INGEST_TOKEN)) {
@@ -193,9 +209,10 @@ export async function handleSpeedtest(req: Request, env: Env): Promise<Response>
     isp: validText(body.isp, MAX_TEXT_LEN) ? body.isp : null,
   });
   // Fan out a low-speed alert to confirmed subscribers if this sample is below
-  // the threshold (throttled inside notifyLowSpeed). Non-blocking-ish: awaited so
-  // the Worker doesn't get torn down mid-send, but it self-gates to stay cheap.
-  await notifyLowSpeed(env, body.download_mbps, body.upload_mbps, ts);
+  // the threshold (throttled inside notifyLowSpeed). In the background: the
+  // sample is stored, and the agent's reply must not wait on one email per
+  // subscriber. notifyLowSpeed logs its own send failures; this catches the rest.
+  ctx.waitUntil(notifyLowSpeed(env, body.download_mbps, body.upload_mbps, ts).catch((err) => console.error("low-speed alert failed", err)));
   return json({ ok: true });
 }
 
