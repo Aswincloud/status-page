@@ -220,10 +220,68 @@ test("UI: a silent prober reads as 'no recent checks', and the footer age keeps 
     route.fulfill({ json: { generated_at: Date.now(), overall: "major", monitors: [monitor], incidents: [], speed: { latest: null, series: [] } } }),
   );
   await page.goto("/");
+  // Every monitor is stale: the banner says the data stopped, not that home is down.
+  await expect(page.locator("#overall-title")).toHaveText("No recent monitoring data");
+  await expect(page.locator("#overall")).toHaveClass(/overall--major/);
   await expect(page.locator("#monitors .pill")).toHaveText("No data");
   await expect(page.locator("#monitors .chart-now")).toContainText("no recent checks");
   await expect(page.locator("#monitors .chart-now")).not.toContainText("checked");
   await expect(page.locator("#updated")).toHaveText("Updated just now");
   await page.clock.fastForward(31_000);
   await expect(page.locator("#updated")).toHaveText("Updated 31s ago");
+});
+
+test("UI: charts place samples at their real time, so a gap in the data shows as a gap", async ({ page }) => {
+  const t0 = Date.UTC(2026, 0, 1, 0, 0);
+  const HOUR = 3_600_000;
+  // Two tests 15 minutes apart, then nothing for almost 12 hours, then one more.
+  const series = [
+    { ts: t0, down: 300, up: 300, ping: 5 },
+    { ts: t0 + HOUR / 4, down: 200, up: 300, ping: 5 },
+    { ts: t0 + 12 * HOUR, down: 100, up: 300, ping: 5 },
+  ];
+  const day = Date.UTC(2026, 0, 1);
+  const monitor = {
+    id: "home-internet", name: "Home Internet", group: "internet", type: null, target: null, display: "ISP fiber",
+    up: true, stale: false, last_checked: Date.now(), last_latency_ms: 20,
+    uptime: { d1: 100, d7: 100, d30: 100 },
+    days: [{ day, state: "nodata", uptime: null }, { day: day + 86_400_000, state: "up", uptime: 100 }],
+    // A failed check in the middle: the line breaks there, and each side keeps its own fill.
+    latency: [0, 1, 2, 3, 4].map((i) => ({ ts: t0 + i * 60_000, latency_ms: i === 2 ? null : 20 })),
+  };
+  await page.route("**/api/status", (route) =>
+    route.fulfill({
+      json: {
+        generated_at: Date.now(), overall: "operational", monitors: [monitor], incidents: [],
+        speed: { latest: series[2], avgDown: 200, avgUp: 300, peakDown: 300, peakUp: 300, server: null, isp: null, windowHours: 24, series },
+      },
+    }),
+  );
+  await page.goto("/");
+
+  // x positions (viewBox is 600 wide, 4 of padding): 0h, 0.25h and 12h.
+  const line = (await page.locator("#speed-card svg[data-chart] path[stroke='var(--dl)']").getAttribute("d"))!;
+  const xs = line.split(/[ML]/).filter(Boolean).map((seg) => Number(seg.trim().split(" ")[0]));
+  expect(xs).toHaveLength(3);
+  expect(xs[0]).toBe(4);
+  expect(xs[1]).toBeCloseTo(4 + (0.25 / 12) * 592, 0);
+  expect(xs[2]).toBe(596);
+
+  // Hovering the empty stretch reads the nearest real sample, not an invented one.
+  const svg = page.locator("#speed-card svg[data-chart]");
+  await svg.scrollIntoViewIfNeeded();
+  const box = (await svg.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.8, box.y + box.height / 2);
+  await expect(page.locator("#tip")).toContainText("100 Mbps");
+  await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2);
+  await expect(page.locator("#tip")).toContainText("200 Mbps");
+
+  // Latency: two separate runs, each with its own closed area.
+  const area = (await page.locator("#monitors svg.chart path[fill^='url']").getAttribute("d"))!;
+  expect(area.split("M")).toHaveLength(3);
+  expect(area.split("Z")).toHaveLength(3);
+
+  // The label under the day bar's left end is the first cell's (UTC) day.
+  await expect(page.locator("#monitors .daybar-legend span").first()).toHaveText(/Jan 1/);
+  await expect(page.locator("#monitors .day").first()).toHaveAttribute("data-tip", /^Jan 1 /);
 });

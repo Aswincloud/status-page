@@ -473,6 +473,11 @@
     });
   }
 
+  // "since 3:05 PM" is only clear for today; an older start carries its date.
+  function fmtSince(ts) {
+    return new Date(ts).toDateString() === new Date().toDateString() ? fmtClock(ts) : fmtDate(ts);
+  }
+
   // ---- tooltip (shared, for day bars) ----
   const tip = $("#tip");
   // The tooltip is centred on x (CSS translate). Near a screen edge that would
@@ -522,13 +527,12 @@
   });
 
   // Attach hover-to-read to one chart SVG.
-  // cfg = { points, vb:{W,H,padT,padB,padX}, top, series:[{key,label,color,unit}] }
+  // cfg = { points, vb:{W,H,padT,padB,padX}, axis, top, series:[{key,label,color,unit}] }
   function attachChartHover(svg, cfg) {
     if (!svg || !cfg || !cfg.points || cfg.points.length === 0 || cfg.top == null) return;
-    const { points, vb, series } = cfg;
+    const { points, vb, series, axis } = cfg;
     const top = cfg.top;
     const base = cfg.base ?? 0;
-    const n = points.length;
     svg.style.cursor = "crosshair";
 
     // Pointer events cover mouse, pen and touch: on a phone, touching the chart
@@ -538,9 +542,11 @@
       if (rect.width === 0) return;
       let f = (e.clientX - rect.left) / rect.width;
       f = Math.max(0, Math.min(1, f));
-      const i = Math.round(f * (n - 1));
-      const p = points[i];
-      const px = rect.left + (n === 1 ? 0 : i / (n - 1)) * rect.width;
+      // Nearest sample in time to the pointer (points sit at their real time).
+      const want = axis.timeAt(f * vb.W);
+      let p = points[0];
+      for (const q of points) if (Math.abs(q.ts - want) < Math.abs(p.ts - want)) p = q;
+      const px = rect.left + (axis.x(p.ts) / vb.W) * rect.width;
 
       guideEl.style.left = px + "px";
       guideEl.style.top = rect.top + "px";
@@ -594,12 +600,25 @@
     const lineDown = line.find((m) => !m.up);
     const svcDown = services.filter((m) => !m.up);
 
-    if (data.overall === "major" && lineDown) {
+    // Every monitor stale = no checks are arriving at all. That is recorded as
+    // an outage (never a silent green), but what is known is only that the data
+    // stopped: home may be offline, or the machine that checks it may be.
+    const noData = data.monitors.length > 0 && data.monitors.every((m) => m.stale);
+    const openSince = (m) => (data.incidents || []).find((i) => i.monitor_id === m.id && i.resolved_at == null);
+
+    if (data.overall === "major" && noData) {
+      el.classList.add("overall--major");
+      title.textContent = "No recent monitoring data";
+      const since = openSince(lineDown || data.monitors[0]);
+      sub.textContent =
+        (since ? `Checks stopped arriving around ${fmtSince(since.started_at)}` : "Checks have stopped arriving") +
+        " · home may be offline, or the monitoring itself is";
+    } else if (data.overall === "major" && lineDown) {
       el.classList.add("overall--major");
       title.textContent = "Home internet is down";
-      const since = (data.incidents || []).find((i) => i.monitor_id === lineDown.id && i.resolved_at == null);
+      const since = openSince(lineDown);
       sub.textContent = since
-        ? `Unreachable since ${fmtClock(since.started_at)} · services behind it are offline too`
+        ? `Unreachable since ${fmtSince(since.started_at)} · services behind it are offline too`
         : "The home connection isn't reachable from outside";
     } else if (data.overall === "operational") {
       el.classList.add("overall--operational");
@@ -678,8 +697,48 @@
 
   const fmtTick = (t) => (t >= 1000 ? t / 1000 + "k" : String(Math.round(t)));
 
+  // X axis: every point sits at its real time, so a stretch with missing samples
+  // (the speed agent or the prober was offline for a while) shows as a stretch,
+  // and the evenly spaced time labels are true. Plotting by sample index instead
+  // squeezed such gaps to nothing: twelve empty hours looked like fifteen minutes.
+  function timeAxis(points, vb) {
+    const t0 = points[0].ts;
+    const span = points[points.length - 1].ts - t0;
+    const inner = vb.W - 2 * vb.padX;
+    return {
+      t0,
+      span,
+      x: (ts) => vb.padX + (span > 0 ? (ts - t0) / span : 0) * inner,
+      timeAt: (vbX) => t0 + Math.max(0, Math.min(1, (vbX - vb.padX) / inner)) * span,
+    };
+  }
+
+  // Line + filled area for one series. A null value (a failed check) lifts the
+  // pen, and each unbroken run gets its own area down to the baseline.
+  function seriesPaths(points, key, x, y, baseline) {
+    const runs = [];
+    let run = null;
+    for (const p of points) {
+      if (p[key] == null) {
+        run = null;
+        continue;
+      }
+      if (!run) runs.push((run = []));
+      run.push([x(p.ts).toFixed(1), y(p[key]).toFixed(1)]);
+    }
+    let line = "";
+    let area = "";
+    for (const r of runs) {
+      const d = r.map(([px, py], i) => `${i ? "L" : "M"}${px} ${py}`).join(" ");
+      // A lone sample between two failures still shows, as a dot (round caps).
+      line += r.length === 1 ? `${d} h0.01 ` : `${d} `;
+      if (r.length > 1) area += `${d} L${r[r.length - 1][0]} ${baseline} L${r[0][0]} ${baseline} Z `;
+    }
+    return { line, area };
+  }
+
   // Build gridlines (SVG) + Y labels + X time labels for a scale.
-  function buildAxes(scale, vb, points) {
+  function buildAxes(scale, vb, points, axis) {
     const { base, top, ticks } = scale;
     const { W, H, padT, padB } = vb;
     const yv = (v) => padT + (1 - (v - base) / (top - base)) * (H - padT - padB);
@@ -690,16 +749,12 @@
       .map((t) => `<span style="top:${((yv(t) / H) * 100).toFixed(2)}%">${fmtTick(t)}</span>`)
       .join("");
     let xLabels = "";
-    if (points && points.length > 1) {
-      // Evenly-spaced time ticks across the window (a real x-axis scale, not just
-      // the two endpoints). Index-based like the plotted line, so they line up.
-      // .chart-x is flex/space-between, so N spans distribute evenly with no CSS.
-      const n = points.length;
-      const want = Math.min(5, n);
-      const idx = [...new Set(
-        Array.from({ length: want }, (_, k) => Math.round((k / (want - 1)) * (n - 1))),
-      )];
-      xLabels = idx.map((i) => `<span>${fmtClock(points[i].ts)}</span>`).join("");
+    if (points && points.length > 1 && axis.span > 0) {
+      // Evenly spaced time ticks across the window. .chart-x is flex/space-between,
+      // so N spans spread evenly, which matches the linear time axis.
+      const want = Math.min(5, points.length);
+      const labels = Array.from({ length: want }, (_, k) => fmtClock(axis.t0 + (k / (want - 1)) * axis.span));
+      xLabels = labels.map((l) => `<span>${l}</span>`).join("");
     }
     return { grid, yLabels, xLabels };
   }
@@ -709,7 +764,7 @@
   // don't distort. viewBox units; CSS sizes it.
   function latencyChart(points, uid) {
     const vb = { W: 600, H: 96, padT: 8, padB: 6, padX: 4 };
-    const { W, H, padT, padB, padX } = vb;
+    const { W, H, padT, padB } = vb;
     const chartId = "lat-" + uid;
     const lat = points.map((p) => p.latency_ms).filter((v) => v != null);
     if (lat.length === 0) {
@@ -717,25 +772,11 @@
     }
     const scale = computeScale(lat);
     const { base, top } = scale;
-    const n = points.length;
-    const x = (i) => padX + (i / Math.max(1, n - 1)) * (W - 2 * padX);
+    const axis = timeAxis(points, vb);
     const y = (v) => padT + (1 - (v - base) / (top - base)) * (H - padT - padB);
-
-    let line = "";
-    let pen = false;
-    points.forEach((p, i) => {
-      if (p.latency_ms == null) {
-        pen = false;
-        return;
-      }
-      line += `${pen ? "L" : "M"}${x(i).toFixed(1)} ${y(p.latency_ms).toFixed(1)} `;
-      pen = true;
-    });
-    const lastUp = points[n - 1].latency_ms != null;
-    const area = lastUp
-      ? `<path d="${line}L${x(n - 1).toFixed(1)} ${H - padB} L${x(0).toFixed(1)} ${H - padB} Z" fill="url(#lg-${uid})" opacity="0.16"/>`
-      : "";
-    const ax = buildAxes(scale, vb, points);
+    const { line, area: areaPath } = seriesPaths(points, "latency_ms", axis.x, y, H - padB);
+    const area = areaPath ? `<path d="${areaPath}" fill="url(#lg-${uid})" opacity="0.16"/>` : "";
+    const ax = buildAxes(scale, vb, points, axis);
 
     const html = `
       <div class="chart-wrap">
@@ -756,6 +797,7 @@
       cfg: {
         points: points.map((p) => ({ ts: p.ts, latency_ms: p.latency_ms })),
         vb,
+        axis,
         base,
         top,
         series: [{ key: "latency_ms", label: "Response", color: "var(--up)", unit: "ms" }],
@@ -844,7 +886,7 @@
   // dual stacked-area chart: download + upload Mbps over the window
   function throughputChart(series, uid) {
     const vb = { W: 600, H: 120, padT: 8, padB: 6, padX: 4 };
-    const { W, H, padT, padB, padX } = vb;
+    const { W, H, padT, padB } = vb;
     const chartId = "spd-" + uid;
     if (!series || series.length === 0) {
       return { html: `<div class="speed-empty">Waiting for the first speed test…</div>`, hover: null };
@@ -852,23 +894,11 @@
     const allVals = series.flatMap((p) => [p.down, p.up]);
     const scale = computeScale(allVals);
     const { base, top } = scale;
-    const n = series.length;
-    const x = (i) => padX + (i / Math.max(1, n - 1)) * (W - 2 * padX);
+    const axis = timeAxis(series, vb);
     const y = (v) => padT + (1 - (v - base) / (top - base)) * (H - padT - padB);
-
-    const pathFor = (key) => {
-      let d = "";
-      series.forEach((p, i) => {
-        d += `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(p[key]).toFixed(1)} `;
-      });
-      return d;
-    };
-    const dlLine = pathFor("down");
-    const ulLine = pathFor("up");
-    const baseline = H - padB;
-    const dlArea = `${dlLine}L${x(n - 1).toFixed(1)} ${baseline} L${x(0).toFixed(1)} ${baseline} Z`;
-    const ulArea = `${ulLine}L${x(n - 1).toFixed(1)} ${baseline} L${x(0).toFixed(1)} ${baseline} Z`;
-    const ax = buildAxes(scale, vb, series);
+    const { line: dlLine, area: dlArea } = seriesPaths(series, "down", axis.x, y, H - padB);
+    const { line: ulLine, area: ulArea } = seriesPaths(series, "up", axis.x, y, H - padB);
+    const ax = buildAxes(scale, vb, series, axis);
 
     const html = `
       <div class="chart-wrap">
@@ -884,8 +914,8 @@
           ${ax.grid}
           <path d="${ulArea}" fill="url(#ul-${uid})"/>
           <path d="${dlArea}" fill="url(#dl-${uid})"/>
-          <path d="${ulLine}" fill="none" stroke="var(--ul)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-          <path d="${dlLine}" fill="none" stroke="var(--dl)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+          <path d="${ulLine}" fill="none" stroke="var(--ul)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+          <path d="${dlLine}" fill="none" stroke="var(--dl)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
         </svg>
         <div class="chart-y">${ax.yLabels}</div>
       </div>
@@ -895,6 +925,7 @@
       cfg: {
         points: series.map((p) => ({ ts: p.ts, down: p.down, up: p.up })),
         vb,
+        axis,
         base,
         top,
         series: [
@@ -932,7 +963,7 @@
           d.state === "nodata"
             ? "No data"
             : `${d.uptime != null ? uptimeNum(d.uptime) + "% up" : ""}`;
-        const date = new Date(d.day).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+        const date = new Date(d.day).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
         return `<div class="day ${dayClass(d)}" data-tip="${date} · ${label || d.state}"></div>`;
       })
       .join("");
@@ -944,9 +975,11 @@
         (imperfect ? `${imperfect} day${imperfect === 1 ? "" : "s"} with downtime` : "no downtime")
       : "No uptime history yet";
 
-    const firstDay = m.days.find((d) => d.state !== "nodata");
-    const rangeLabel = firstDay
-      ? new Date(firstDay.day).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    // The label under the bar's left end names the day that cell stands for (it
+    // used to name the first day *with data*, which sits further right whenever
+    // the monitor is younger than the bar).
+    const rangeLabel = m.days.length
+      ? new Date(m.days[0].day).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" })
       : "90 days ago";
 
     const lastLatency =
