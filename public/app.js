@@ -639,6 +639,7 @@
     // Every monitor stale = no checks are arriving at all. That is recorded as
     // an outage (never a silent green), but what is known is only that the data
     // stopped: home may be offline, or the machine that checks it may be.
+    let shown = data.overall; // what the banner, tab title and favicon present
     const noData = data.monitors.length > 0 && data.monitors.every((m) => m.stale);
     const openSince = (m) => (data.incidents || []).find((i) => i.monitor_id === m.id && i.resolved_at == null);
 
@@ -649,6 +650,18 @@
       sub.textContent =
         (since ? `Checks stopped arriving around ${fmtSince(since.started_at)}` : "Checks have stopped arriving") +
         " · home may be offline, or the monitoring itself is";
+    } else if (data.overall === "major" && lineDown && services.some((m) => m.up && !m.stale)) {
+      // The direct check to the home line fails, yet services served from home
+      // still answer: not a full outage (typically the home address changed and
+      // the direct check hasn't caught up). Don't claim everything is offline.
+      shown = "partial";
+      el.classList.add("overall--partial");
+      title.textContent = "Home line check failing · services reachable";
+      const since = openSince(lineDown);
+      const upCount = services.filter((m) => m.up).length;
+      sub.textContent =
+        (since ? `No direct connection since ${fmtSince(since.started_at)}` : "No direct connection to the home line") +
+        ` · ${upCount} of ${services.length} service${services.length === 1 ? "" : "s"} still up`;
     } else if (data.overall === "major" && lineDown) {
       el.classList.add("overall--major");
       title.textContent = "Home internet is down";
@@ -677,7 +690,7 @@
       title.textContent = "No monitors yet";
       sub.textContent = "Waiting for the first heartbeat";
     }
-    reflectTab(data.overall, title.textContent);
+    reflectTab(shown, title.textContent);
   }
 
   // ---- tab title + favicon follow the overall state ----

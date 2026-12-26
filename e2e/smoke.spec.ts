@@ -324,3 +324,28 @@ test("UI: the sign-in provider menu works from the keyboard", async ({ page }) =
   await page.locator("#overall-title").click();
   await expect(page.locator("#provider-menu")).toHaveCount(0);
 });
+
+test("UI: a failing line check while services still answer is not shown as a full outage", async ({ page }) => {
+  const base = { type: null, target: null, stale: false, last_checked: Date.now(), uptime: { d1: 99, d7: 99, d30: 99 }, days: [], latency: [] };
+  const started = Date.now() - 5 * 60_000;
+  await page.route("**/api/status", (route) =>
+    route.fulfill({
+      json: {
+        generated_at: Date.now(), overall: "major",
+        monitors: [
+          { ...base, id: "home-internet", name: "Home Internet", group: "internet", display: "ISP fiber", up: false, last_latency_ms: null },
+          { ...base, id: "svc", name: "Torrent", group: "service", display: "app", up: true, last_latency_ms: 80 },
+        ],
+        incidents: [{ monitor_id: "home-internet", monitor_name: "Home Internet", monitor_group: "internet", silent: 0, started_at: started, resolved_at: null }],
+        speed: { latest: null, series: [] },
+      },
+    }),
+  );
+  await page.goto("/");
+  await expect(page.locator("#overall-title")).toHaveText("Home line check failing · services reachable");
+  await expect(page.locator("#overall-sub")).toContainText("1 of 1 service still up");
+  await expect(page.locator("#overall-sub")).not.toContainText("offline too");
+  await expect(page.locator("#overall")).toHaveClass(/overall--partial/);
+  await expect(page.locator("#monitors .pill")).toHaveText("Down"); // the line's own card is unchanged
+  expect(decodeURIComponent((await page.locator('link[rel="icon"]').getAttribute("href"))!)).toContain("#ffd60a");
+});
