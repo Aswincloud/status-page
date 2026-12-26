@@ -24,7 +24,7 @@ import {
   latestCheck,
   listMonitors,
   openIncident,
-  resolveIncident,
+  resolveIncidents,
   setControl,
   startIncident,
   unsubscribeByToken,
@@ -73,6 +73,9 @@ export async function applyCheck(
 
   const wasUp = prev ? prev.up === 1 : true; // assume up before first data point
   const isService = monitor.grp !== "internet";
+  // A "down" written by the cron watchdog means no heartbeat arrived, which is
+  // not the same as a failed check: the alert says so.
+  const noData = source === "watchdog";
   if (!up) {
     const existing = await openIncident(env.DB, monitor.id);
     if (!existing) {
@@ -80,26 +83,25 @@ export async function applyCheck(
       // is open": a monitor that was retired while down (its incident closed by
       // the watchdog) and is now being reported again, still down.
       const silent = isService && (await internetDown(env.DB));
-      await startIncident(env.DB, monitor.id, ts, silent);
-      if (!silent) await notify(env, monitor, { kind: "down", since: ts });
+      // Only the request that really opened it alerts (see startIncident).
+      const opened = await startIncident(env.DB, monitor.id, ts, silent);
+      if (opened && !silent) await notify(env, monitor, { kind: "down", since: ts, noData });
     } else if (!wasUp && isService && existing.silent && !(await internetDown(env.DB))) {
       // still down: it was silenced by an internet outage that has since ended,
       // so the service is genuinely broken on its own — alert now.
-      await markIncidentLoud(env.DB, existing.id);
-      await notify(env, monitor, { kind: "down", since: existing.started_at });
+      if (await markIncidentLoud(env.DB, existing.id)) {
+        await notify(env, monitor, { kind: "down", since: existing.started_at, noData });
+      }
     }
   } else if (!wasUp) {
     // down → up: resolve the open incident.
     const existing = await openIncident(env.DB, monitor.id);
-    if (existing) {
-      await resolveIncident(env.DB, existing.id, ts);
-      if (!existing.silent) {
-        await notify(env, monitor, {
-          kind: "recovered",
-          since: existing.started_at,
-          durationMs: ts - existing.started_at,
-        });
-      }
+    if (existing && (await resolveIncidents(env.DB, monitor.id, ts)) && !existing.silent) {
+      await notify(env, monitor, {
+        kind: "recovered",
+        since: existing.started_at,
+        durationMs: ts - existing.started_at,
+      });
     }
   }
 }

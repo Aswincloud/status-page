@@ -16,7 +16,7 @@ import {
   openIncident,
   proberChecksPerMinute,
   proberSilent,
-  resolveIncident,
+  resolveIncidents,
   setControl,
   pruneOldChecks,
   pruneOldSpeedtests,
@@ -237,5 +237,5 @@ async function watchdog(env: Env, m: MonitorRow, now: number, proberAlive: boole
   // good, and an open incident on a removed *internet* monitor would keep every
   // service outage classed as "during an internet outage", i.e. never alerted.
   // /api/status stops listing the monitor shortly after (monitorRetired).
-  if (proberAlive) await resolveIncident(env.DB, incident.id, now);
+  if (proberAlive) await resolveIncidents(env.DB, m.id, now);
 }

@@ -205,15 +205,30 @@ export async function openIncident(
 
 // `silent` marks an incident whose alerts were suppressed (a service that went
 // down only because the home internet did), so its recovery stays quiet too.
-export async function startIncident(db: D1Database, monitorId: string, at: number, silent = false): Promise<void> {
-  await db
-    .prepare(`INSERT INTO incidents (monitor_id, started_at, resolved_at, silent) VALUES (?, ?, NULL, ?)`)
+//
+// Opens the incident only if the monitor has none open, in one statement, and
+// reports whether it did. Two requests can reach this point together (the cron
+// watchdog and a prober heartbeat, or two heartbeats): with a separate "is one
+// open?" read both would insert, and since a recovery closed just one row the
+// other stayed "ongoing" for good (for an internet monitor that also kept every
+// later service outage classed as "during an internet outage").
+export async function startIncident(db: D1Database, monitorId: string, at: number, silent = false): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `INSERT INTO incidents (monitor_id, started_at, resolved_at, silent)
+       SELECT ?1, ?2, NULL, ?3
+       WHERE NOT EXISTS (SELECT 1 FROM incidents WHERE monitor_id = ?1 AND resolved_at IS NULL)`,
+    )
     .bind(monitorId, at, silent ? 1 : 0)
     .run();
+  return (res.meta.changes ?? 0) > 0;
 }
 
-export async function markIncidentLoud(db: D1Database, incidentId: number): Promise<void> {
-  await db.prepare(`UPDATE incidents SET silent = 0 WHERE id = ?`).bind(incidentId).run();
+// Un-silence an incident. True only for the call that actually changed it, so
+// the "still down" alert that follows is sent once.
+export async function markIncidentLoud(db: D1Database, incidentId: number): Promise<boolean> {
+  const res = await db.prepare(`UPDATE incidents SET silent = 0 WHERE id = ? AND silent <> 0`).bind(incidentId).run();
+  return (res.meta.changes ?? 0) > 0;
 }
 
 // Is any internet monitor currently down (open incident)? Used to tell "service
@@ -228,8 +243,15 @@ export async function internetDown(db: D1Database): Promise<boolean> {
   return !!row;
 }
 
-export async function resolveIncident(db: D1Database, incidentId: number, at: number): Promise<void> {
-  await db.prepare(`UPDATE incidents SET resolved_at = ? WHERE id = ?`).bind(at, incidentId).run();
+// Close every open incident of a monitor (normally exactly one; more only if
+// duplicates were left behind before startIncident became atomic). True only
+// for the call that actually closed something, so the recovery alert is sent once.
+export async function resolveIncidents(db: D1Database, monitorId: string, at: number): Promise<boolean> {
+  const res = await db
+    .prepare(`UPDATE incidents SET resolved_at = ? WHERE monitor_id = ? AND resolved_at IS NULL`)
+    .bind(at, monitorId)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
 }
 
 export async function pruneOldChecks(db: D1Database, olderThan: number): Promise<void> {
