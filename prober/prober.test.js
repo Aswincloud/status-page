@@ -111,3 +111,25 @@ test("warns at startup about monitors the Worker would ignore, and when it drops
   assert.match(output(), /monitor "no-name" is missing name/);
   assert.match(output(), /Worker accepted only 1\/2/);
 });
+
+test("freshDns: says so (once) when the authoritative lookup fails, and skips DNS for an IP literal", async (t) => {
+  const { server, posts, port } = await startServer(accept);
+  const { child, output } = runProber({
+    ingestUrl: `http://127.0.0.1:${port}/api/ingest`,
+    intervalSeconds: 1,
+    confirmSeconds: 1,
+    confirmSamples: 2,
+    monitors: [
+      // .invalid never resolves (RFC 6761), with or without a network.
+      { id: "line", name: "Line", type: "tcp", target: `prober-test.invalid:${port}`, freshDns: true },
+      { id: "literal", name: "Literal", type: "tcp", target: `127.0.0.1:${port}`, freshDns: true },
+    ],
+  });
+  t.after(() => { child.kill(); server.close(); });
+
+  await waitFor(() => posts.length >= 3, "three heartbeats", 60_000);
+  const byId = Object.fromEntries(posts[2].body.checks.map((c) => [c.id, c.up]));
+  assert.deepEqual(byId, { line: false, literal: true });
+  assert.equal(output().split("fresh DNS for line is not working").length - 1, 1, output());
+  assert.doesNotMatch(output(), /fresh DNS for literal/);
+});

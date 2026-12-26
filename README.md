@@ -66,7 +66,11 @@ Each monitor has a `group`:
 **Dynamic home IP:** set `"freshDns": true` on the internet monitor. Each cycle the
 prober follows the CNAME and asks the DDNS provider's **authoritative** nameservers.
 When the ISP hands out a new IP it's picked up on the next check, instead of after the
-15-minute DDNS TTL, which would otherwise look like an outage.
+15-minute DDNS TTL, which would otherwise look like an outage. If that lookup can't be
+done (for example the prober's host blocks direct DNS queries), the prober logs
+`fresh DNS for <id> is not working` once and falls back to the system resolver; it
+also logs every `address changed` it sees. A daily "outage" of up to 15 minutes while
+the services stay up is the sign to look for those lines in `docker compose logs`.
 
 **Flap damping:** when the first sample agrees with the current state it's reported
 straight away (one connection per cycle). Only a possible flip triggers the 5-sample /
