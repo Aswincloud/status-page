@@ -120,6 +120,14 @@ describe("broker sign-in", () => {
   it("logout clears the session", async () => {
     const r = await call("/api/auth/logout");
     expect(r.headers.get("set-cookie")).toMatch(/^sess=;.*Max-Age=0/i);
+    const sameOrigin = await call("/api/auth/logout", { headers: { "sec-fetch-site": "same-origin" } });
+    expect(sameOrigin.headers.get("set-cookie")).toMatch(/^sess=;.*Max-Age=0/i);
+  });
+
+  it("logout triggered from another site changes nothing", async () => {
+    const r = await call("/api/auth/logout", { headers: { "sec-fetch-site": "cross-site" } });
+    expect(r.status).toBe(302);
+    expect(r.headers.get("set-cookie")).toBeNull();
   });
 });
 

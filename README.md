@@ -47,7 +47,7 @@ home and pushes heartbeats in.
 |---|---|
 | 🌐 **Home internet is down** | The direct TCP check to the home line fails → pushes `down` → recorded, incident opened, alerts fire. Services behind it show *Unreachable* and don't send their own alerts. |
 | 🧩 **One service is down** (line fine) | That service's check fails → banner shows *partial*, the service alerts on its own. |
-| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage, then keeps recording "down" checks at the prober's usual rate until it is back (for up to 7 days), so the uptime figures cover the whole gap. No silent green. |
+| 🖥️ **The prober/server itself dies** | No heartbeats arrive → the Worker's per-minute **cron watchdog** sees stale data (>2 min) and records a synthetic outage, then keeps recording "down" checks at the prober's usual rate until it is back (for up to 7 days), so the uptime figures cover the whole gap. No silent green. The banner then reads *No recent monitoring data* and the alert says no heartbeat arrived, since it may be the prober that is offline rather than home. |
 
 ### Internet vs services
 
@@ -66,7 +66,11 @@ Each monitor has a `group`:
 **Dynamic home IP:** set `"freshDns": true` on the internet monitor. Each cycle the
 prober follows the CNAME and asks the DDNS provider's **authoritative** nameservers.
 When the ISP hands out a new IP it's picked up on the next check, instead of after the
-15-minute DDNS TTL, which would otherwise look like an outage.
+15-minute DDNS TTL, which would otherwise look like an outage. If that lookup can't be
+done (for example the prober's host blocks direct DNS queries), the prober logs
+`fresh DNS for <id> is not working` once and falls back to the system resolver; it
+also logs every `address changed` it sees. A daily "outage" of up to 15 minutes while
+the services stay up is the sign to look for those lines in `docker compose logs`.
 
 **Flap damping:** when the first sample agrees with the current state it's reported
 straight away (one connection per cycle). Only a possible flip triggers the 5-sample /

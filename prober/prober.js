@@ -64,6 +64,10 @@ for (const mon of cfg.monitors) {
 // resolver on any hiccup.
 const nsCache = new Map(); // zone → { servers: [ip], at }
 const NS_CACHE_MS = 60 * 60 * 1000;
+// Every lookup here is bounded: an unresponsive resolver must cost a cycle a few
+// seconds at most, never stall it (the default is 4 tries of 5s and more).
+const DNS_OPTS = { timeout: 2000, tries: 2 };
+const sysDns = new dns.promises.Resolver(DNS_OPTS); // the system's configured servers
 
 async function authoritativeServers(name) {
   const labels = name.split(".");
@@ -72,8 +76,8 @@ async function authoritativeServers(name) {
     const hit = nsCache.get(zone);
     if (hit && Date.now() - hit.at < NS_CACHE_MS) return hit.servers;
     let ns;
-    try { ns = await dns.promises.resolveNs(zone); } catch { continue; }
-    const ips = (await Promise.all(ns.map((h) => dns.promises.resolve4(h).catch(() => [])))).flat();
+    try { ns = await sysDns.resolveNs(zone); } catch { continue; }
+    const ips = (await Promise.all(ns.map((h) => sysDns.resolve4(h).catch(() => [])))).flat();
     if (ips.length) {
       nsCache.set(zone, { servers: ips, at: Date.now() });
       return ips;
@@ -82,23 +86,52 @@ async function authoritativeServers(name) {
   return null;
 }
 
+// Resolves to { addr, fresh }. `fresh: false` means the authoritative lookup did
+// not work and `addr` is just the host name again, to be resolved by the system
+// resolver at connect time, which may hand out the old address until its TTL ends.
 async function freshResolve(host) {
+  if (net.isIP(host)) return { addr: host, fresh: true }; // nothing to look up
   try {
     let name = host;
     for (let hops = 0; hops < 5; hops++) {
-      const cname = await dns.promises.resolveCname(name).catch(() => null);
+      const cname = await sysDns.resolveCname(name).catch(() => null);
       if (!cname || !cname.length) break;
       name = cname[0];
     }
     const servers = await authoritativeServers(name);
-    if (!servers) return host;
-    const r = new dns.promises.Resolver({ timeout: 2000, tries: 2 });
+    if (!servers) return { addr: host, fresh: false, why: `no authoritative servers found for ${name}` };
+    const r = new dns.promises.Resolver(DNS_OPTS);
     r.setServers(servers);
     const [ip] = await r.resolve4(name);
-    return ip || host;
-  } catch {
-    return host; // let the connect resolve it normally
+    return ip ? { addr: ip, fresh: true } : { addr: host, fresh: false, why: `no A record for ${name}` };
+  } catch (err) {
+    return { addr: host, fresh: false, why: err?.code || err?.message || String(err) };
   }
+}
+
+// freshDns used to fail silently: when the authoritative lookup did not work (a
+// host that blocks direct DNS, say) the prober quietly went back to cached
+// answers, and an address change showed up as an outage of up to the record's
+// TTL with nothing in the logs to explain it. Say so, once per change of state,
+// and note every address change so outages can be matched against them.
+const dnsState = new Map(); // monitor id → { fresh, addr }
+async function freshAddress(mon, host) {
+  const res = await freshResolve(host);
+  const prev = dnsState.get(mon.id);
+  const stamp = new Date().toISOString();
+  if (!res.fresh && (!prev || prev.fresh)) {
+    console.warn(
+      `[${stamp}] fresh DNS for ${mon.id} is not working (${res.why}); using the system resolver, ` +
+      "which can keep returning an old address until the record's TTL runs out",
+    );
+  } else if (res.fresh && prev && !prev.fresh) {
+    console.log(`[${stamp}] fresh DNS for ${mon.id} is working again`);
+  }
+  if (res.fresh && prev?.fresh && prev.addr !== res.addr) {
+    console.log(`[${stamp}] ${mon.id}: address changed ${prev.addr} → ${res.addr}`);
+  }
+  dnsState.set(mon.id, { fresh: res.fresh, addr: res.addr });
+  return res.addr;
 }
 
 // ---- check implementations ----
@@ -180,7 +213,7 @@ async function confirmedCheck(mon) {
   const prev = lastState.has(mon.id) ? lastState.get(mon.id) : true; // assume up before first data
   const gap = CONFIRM_SAMPLES > 1 ? (CONFIRM_SECONDS * 1000) / (CONFIRM_SAMPLES - 1) : 0;
   const host = String(mon.target).split(":")[0];
-  const addr = mon.freshDns && mon.type !== "http" ? await freshResolve(host) : undefined;
+  const addr = mon.freshDns && mon.type !== "http" ? await freshAddress(mon, host) : undefined;
 
   const first = await runCheck(mon, SAMPLE_TIMEOUT, addr);
   if (first.up === prev) {

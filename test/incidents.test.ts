@@ -501,3 +501,39 @@ describe("monitors removed from the prober's config", () => {
     }
   });
 });
+
+describe("incidents under concurrent requests", () => {
+  it("two simultaneous 'down' reports open one incident and send one alert", async () => {
+    const env = testEnv();
+    // e.g. the cron watchdog and a returning prober, or two overlapping heartbeats
+    await Promise.all([
+      applyCheck(env, monitorRow(), false, null, 1_000, "prober"),
+      applyCheck(env, monitorRow(), false, null, 1_001, "watchdog"),
+    ]);
+    expect(await incidents()).toHaveLength(1);
+    expect(slackTexts()).toHaveLength(1);
+  });
+
+  it("a recovery closes every open incident of the monitor, with one alert", async () => {
+    const env = testEnv();
+    // Duplicates left behind by the earlier, non-atomic open.
+    await db().prepare("INSERT INTO incidents (monitor_id, started_at, resolved_at, silent) VALUES ('m1', 500, NULL, 0), ('m1', 600, NULL, 0)").run();
+    await applyCheck(env, monitorRow(), false, null, 1_000, "prober");
+    expect(await incidents()).toHaveLength(2); // no third one
+    await Promise.all([
+      applyCheck(env, monitorRow(), true, 10, 2_000, "prober"),
+      applyCheck(env, monitorRow(), true, 10, 2_001, "prober"),
+    ]);
+    expect((await incidents()).every((i) => i.resolved_at !== null)).toBe(true);
+    expect(slackTexts().filter((t) => t.includes("recovered"))).toHaveLength(1);
+  });
+
+  it("says so when the outage is a missing heartbeat rather than a failed check", async () => {
+    const env = testEnv();
+    await applyCheck(env, monitorRow(), true, 10, 0, "prober");
+    await applyCheck(env, monitorRow(), false, null, 200_000, "watchdog");
+    const line = net.to("slack.com")[0].body.blocks[0].text.text as string;
+    expect(line).toContain("M1 is DOWN since");
+    expect(line).toContain("no heartbeat from the prober");
+  });
+});

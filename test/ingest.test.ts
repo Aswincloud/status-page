@@ -182,3 +182,41 @@ describe("misc routes", () => {
     expect(await r.json()).toEqual({ error: "not found" });
   });
 });
+
+describe("alerts never hold up the heartbeat", () => {
+  it("records the whole batch and answers while an alert provider is still hanging", async () => {
+    const { createExecutionContext, waitOnExecutionContext } = await import("cloudflare:test");
+    const { default: worker } = await import("../src/index");
+    let release!: () => void;
+    const hang = new Promise<void>((r) => (release = r));
+    // Slack accepts the connection and does not answer until released.
+    net.overrides.push(async (c) => {
+      if (new URL(c.url).host !== "slack.com") return undefined;
+      await hang;
+      return Response.json({ ok: true });
+    });
+
+    const ctx = createExecutionContext();
+    const req = new Request("https://hang.status.example.test/api/ingest", {
+      method: "POST",
+      headers: { authorization: `Bearer ${INGEST}`, "content-type": "application/json" },
+      body: JSON.stringify({ checks: [service(false, { id: "a", name: "A" }), service(false, { id: "b", name: "B" })] }),
+    });
+    const res = await Promise.race([
+      worker.fetch(req, testEnv(), ctx),
+      new Promise<null>((r) => setTimeout(() => r(null), 2_000)),
+    ]);
+    expect(res, "the reply waited for the alert").not.toBeNull();
+    expect(await res!.json()).toEqual({ ok: true, accepted: 2 });
+    expect(await rows("SELECT monitor_id, up FROM checks ORDER BY monitor_id")).toEqual([
+      { monitor_id: "a", up: 0 },
+      { monitor_id: "b", up: 0 },
+    ]);
+    expect(await rows("SELECT monitor_id FROM incidents ORDER BY monitor_id")).toEqual([{ monitor_id: "a" }, { monitor_id: "b" }]);
+
+    // The alerts still go out, in the background.
+    release();
+    await waitOnExecutionContext(ctx);
+    expect(net.to("slack.com").map((c) => c.body.text).sort()).toEqual(["🔴 A is DOWN", "🔴 B is DOWN"]);
+  });
+});

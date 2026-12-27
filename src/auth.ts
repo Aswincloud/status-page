@@ -162,6 +162,12 @@ export async function handleCallback(req: Request, env: Env): Promise<Response> 
 
 export function handleLogout(req: Request): Response {
   const origin = new URL(req.url).origin;
+  // Signing out is a plain GET link, so another site could trigger it (an
+  // <img>, a link). Browsers label such requests; those just go home, still
+  // signed in. The page's own button, a typed URL and curl are unaffected.
+  if (req.headers.get("sec-fetch-site") === "cross-site") {
+    return new Response(null, { status: 302, headers: { Location: origin + "/" } });
+  }
   return new Response(null, {
     status: 302,
     headers: {

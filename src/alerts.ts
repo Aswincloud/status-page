@@ -22,6 +22,9 @@ export interface AlertEvent {
   kind: "down" | "recovered";
   since: number; // unix ms the incident started
   durationMs?: number; // set on recovery
+  // "down" recorded by the cron watchdog because heartbeats stopped, not because
+  // a check failed: the monitor, or the prober itself, may be what is offline.
+  noData?: boolean;
 }
 
 function fmtDuration(ms: number): string {
@@ -41,7 +44,9 @@ export async function notify(env: Env, monitor: MonitorRow, ev: AlertEvent): Pro
     ? `🔴 ${monitor.name} is DOWN`
     : `🟢 ${monitor.name} recovered`;
   const line = down
-    ? `${monitor.name} is DOWN since ${when}.`
+    ? ev.noData
+      ? `${monitor.name} is DOWN since ${when} (no heartbeat from the prober, so the prober itself may be what is offline).`
+      : `${monitor.name} is DOWN since ${when}.`
     : `${monitor.name} recovered — was down for ${fmtDuration(ev.durationMs ?? 0)}.`;
 
   await Promise.allSettled([

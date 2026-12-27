@@ -155,7 +155,7 @@ body {
   text-decoration: none;
   white-space: nowrap;
 }
-.provider-item:hover { color: var(--text); background: var(--up-soft); }
+.provider-item:hover, .provider-item:focus-visible { color: var(--text); background: var(--up-soft); outline: none; }
 
 /* ---- sign-in result banner (failed OAuth callback redirects here) ---- */
 .auth-banner {

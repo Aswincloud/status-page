@@ -16,7 +16,7 @@ import {
   openIncident,
   proberChecksPerMinute,
   proberSilent,
-  resolveIncident,
+  resolveIncidents,
   setControl,
   pruneOldChecks,
   pruneOldSpeedtests,
@@ -64,8 +64,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     });
   }
 
-  if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env);
-  if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env);
+  if (p === "/api/ingest" && req.method === "POST") return handleIngest(req, env, ctx);
+  if (p === "/api/speedtest" && req.method === "POST") return handleSpeedtest(req, env, ctx);
   if (p === "/api/agent-ws") return handleAgentWs(req, env);
   if (p === "/api/can-test" && req.method === "GET") return handleCanTest(req, env);
   if (p === "/api/control-check" && req.method === "POST") return handleControlCheck(req, env);
@@ -237,5 +237,5 @@ async function watchdog(env: Env, m: MonitorRow, now: number, proberAlive: boole
   // good, and an open incident on a removed *internet* monitor would keep every
   // service outage classed as "during an internet outage", i.e. never alerted.
   // /api/status stops listing the monitor shortly after (monitorRetired).
-  if (proberAlive) await resolveIncident(env.DB, incident.id, now);
+  if (proberAlive) await resolveIncidents(env.DB, m.id, now);
 }
