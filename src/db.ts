@@ -429,6 +429,32 @@ export async function upsertPendingSubscriber(
     .run();
 }
 
+// Undo upsertPendingSubscriber after its confirmation email could not be sent:
+// a new row is removed, an older pending one gets back the token and time it had
+// (the link in the email that did go out earlier keeps working). Matches on the
+// token just written, so a row that has changed since is left alone.
+export async function rollbackPendingSubscriber(
+  db: D1Database,
+  email: string,
+  writtenToken: string,
+  previous: { confirm_token: string; created_at: number } | null,
+): Promise<void> {
+  if (!previous) {
+    await db
+      .prepare(`DELETE FROM subscribers WHERE email = ? AND status = 'pending' AND confirm_token = ?`)
+      .bind(email, writtenToken)
+      .run();
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE subscribers SET confirm_token = ?, created_at = ?
+       WHERE email = ? AND status = 'pending' AND confirm_token = ?`,
+    )
+    .bind(previous.confirm_token, previous.created_at, email, writtenToken)
+    .run();
+}
+
 // Activate a pending subscriber by its confirm token. The flip is a single
 // conditional UPDATE, so `activated` is true for exactly one request per
 // subscription: repeat clicks (or a mail scanner pre-fetching the link) find the

@@ -26,6 +26,7 @@ import {
   listMonitors,
   openIncident,
   resolveIncidents,
+  rollbackPendingSubscriber,
   setControl,
   startIncident,
   unsubscribeByToken,
@@ -372,7 +373,16 @@ export async function handleSubscribe(req: Request, env: Env): Promise<Response>
   const confirmToken = randToken();
   const unsubToken = existing?.unsub_token ?? randToken();
   await upsertPendingSubscriber(env.DB, email, confirmToken, unsubToken, now);
-  await sendConfirmEmail(env, email, confirmToken);
+  if (!(await sendConfirmEmail(env, email, confirmToken))) {
+    // The email provider refused or didn't answer. Saying "check your inbox"
+    // would leave the visitor waiting for a message that was never sent, and
+    // the row just written would make their next attempts (for the length of
+    // the resend gap) do nothing at all. Put things back and say so. The daily
+    // counter above stays bumped, so failures can't be used to hammer the
+    // provider either.
+    await rollbackPendingSubscriber(env.DB, email, confirmToken, existing);
+    return json({ error: "send_failed" }, { status: 502 });
+  }
   return json({ ok: true, status: "pending" });
 }
 

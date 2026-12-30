@@ -291,6 +291,8 @@
           showMsg("Too many sign-ups right now — please try again later.", "err");
         } else if (res.status === 503) {
           showMsg("Email alerts aren't available right now.", "err");
+        } else if (res.status === 502) {
+          showMsg("Couldn't send the confirmation email — please try again in a few minutes.", "err");
         } else if (res.status === 400) {
           showMsg("That doesn't look like a valid email.", "err");
         } else {
