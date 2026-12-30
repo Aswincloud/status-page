@@ -69,8 +69,11 @@ When the ISP hands out a new IP it's picked up on the next check, instead of aft
 15-minute DDNS TTL, which would otherwise look like an outage. If that lookup can't be
 done (for example the prober's host blocks direct DNS queries), the prober logs
 `fresh DNS for <id> is not working` once and falls back to the system resolver; it
-also logs every `address changed` it sees. A daily "outage" of up to 15 minutes while
-the services stay up is the sign to look for those lines in `docker compose logs`.
+also logs every `address changed` it sees, and each failed check's log line says
+which address was tried (`DOWN[tried 203.0.113.7]`) or that it came from the system
+resolver (`DOWN[address from the system resolver, may be stale]`). A daily "outage"
+of up to 15 minutes while the services stay up is the sign to look for those lines in
+`docker compose logs`.
 
 **Flap damping:** when the first sample agrees with the current state it's reported
 straight away (one connection per cycle). Only a possible flip triggers the 5-sample /

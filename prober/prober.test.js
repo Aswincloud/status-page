@@ -132,4 +132,7 @@ test("freshDns: says so (once) when the authoritative lookup fails, and skips DN
   assert.deepEqual(byId, { line: false, literal: true });
   assert.equal(output().split("fresh DNS for line is not working").length - 1, 1, output());
   assert.doesNotMatch(output(), /fresh DNS for literal/);
+  // Every failed check says on its own line that the address may be stale.
+  assert.ok(output().split("line:DOWN[address from the system resolver, may be stale]").length - 1 >= 3, output());
+  assert.match(output(), /literal:\d+ms/);
 });

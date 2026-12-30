@@ -134,6 +134,16 @@ async function freshAddress(mon, host) {
   return res.addr;
 }
 
+// For the log line of a freshDns monitor that is DOWN: which address was tried,
+// or that the lookup fell back to the system resolver. The warning above is
+// printed once, possibly weeks before the outage being looked at; with this
+// every failed check says on its own line whether a stale address could be why.
+function dnsNote(mon) {
+  const st = dnsState.get(mon.id);
+  if (!st) return "";
+  return st.fresh ? `[tried ${st.addr}]` : "[address from the system resolver, may be stale]";
+}
+
 // ---- check implementations ----
 
 function checkPing(host, timeoutSec = 3) {
@@ -266,7 +276,7 @@ async function cycle() {
   }));
 
   const summary = results
-    .map(({ mon, r }) => `${mon.id}:${r.up ? (r.latency_ms ?? "?") + "ms" : "DOWN"}${r.flapped ? "(flap→held)" : ""}`)
+    .map(({ mon, r }) => `${mon.id}:${r.up ? (r.latency_ms ?? "?") + "ms" : "DOWN" + dnsNote(mon)}${r.flapped ? "(flap→held)" : ""}`)
     .join("  ");
   try {
     const res = await fetch(INGEST_URL, {
