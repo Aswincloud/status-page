@@ -344,6 +344,12 @@ export async function insertSpeedtest(
     .run();
 }
 
+// Time of the newest speed sample (null if none). MAX over idx_speedtests_ts.
+export async function latestSpeedtestTs(db: D1Database): Promise<number | null> {
+  const row = await db.prepare(`SELECT MAX(ts) AS ts FROM speedtests`).first<{ ts: number | null }>();
+  return row?.ts ?? null;
+}
+
 export async function pruneOldSpeedtests(db: D1Database, olderThan: number): Promise<void> {
   await db.prepare(`DELETE FROM speedtests WHERE ts < ?`).bind(olderThan).run();
 }

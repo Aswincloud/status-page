@@ -339,6 +339,9 @@ against a local HTTP server) and `npm run test:e2e` (Playwright against `wrangle
 - Fits comfortably in Cloudflare's **free tier** (Workers + D1 + cron).
 - Raw checks are pruned after **90 days**; uptime % and the day-bar use indexed
   aggregates, and `/api/status` is **edge-cached for 2 minutes** so page loads never re-scan.
+  (The signed-in owner, or the control token, can ask for an uncached snapshot with
+  `/api/status?fresh=1`; the page does this once after a "Test now" so the new result
+  shows straight away. For anyone else the parameter is ignored.)
 - Tunables: `STALE_MS` (2 min) and `RETENTION_MS` (90 d) in `src/db.ts`; check
   interval in `prober/config.json` (`intervalSeconds`).
 - Secrets (`INGEST_TOKEN`, alert credentials) are **Cloudflare Worker secrets** — never committed.

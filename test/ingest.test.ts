@@ -181,6 +181,20 @@ describe("misc routes", () => {
     expect(r.status).toBe(404);
     expect(await r.json()).toEqual({ error: "not found" });
   });
+
+  it("a page address that doesn't exist gets a small HTML 404 with a way back, not JSON", async () => {
+    const r = await call("/no-such-page");
+    expect(r.status).toBe(404);
+    expect(r.headers.get("content-type")).toContain("text/html");
+    expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+    const html = await r.text();
+    expect(html).toContain("Page not found");
+    expect(html).toContain('<a href="/">');
+    // Not a browser navigation: still the JSON shape.
+    const post = await call("/no-such-page", { method: "POST" });
+    expect(post.status).toBe(404);
+    expect(await post.json()).toEqual({ error: "not found" });
+  });
 });
 
 describe("alerts never hold up the heartbeat", () => {

@@ -21,6 +21,7 @@ import {
   internetDown,
   markIncidentLoud,
   insertSpeedtest,
+  latestSpeedtestTs,
   latestCheck,
   listMonitors,
   openIncident,
@@ -268,10 +269,11 @@ function landingPage(
   title: string,
   body: string,
   action?: { path: string; token: string; label: string },
+  status = 200,
 ): Response {
   const button = action
     ? `<form method="post" action="${escapeHtml(action.path)}"><input type="hidden" name="token" value="${escapeHtml(action.token)}"><button type="submit">${escapeHtml(action.label)}</button></form>`
-    : `<a href="https://status.aswincloud.com">Go to status page →</a>`;
+    : `<a href="/">Go to status page →</a>`;
   const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)} · aswincloud status</title>
 <style>body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0b0b0f;color:#f2f2f7;display:grid;place-items:center;min-height:100vh;margin:0}
@@ -282,6 +284,7 @@ a,button{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:n
   // These URLs carry a subscriber's token: keep them out of caches, search
   // indexes and Referer headers.
   return new Response(html, {
+    status,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
@@ -289,6 +292,12 @@ a,button{display:inline-block;background:#f2f2f7;color:#14151a;text-decoration:n
       "x-robots-tag": "noindex",
     },
   });
+}
+
+// A mistyped or outdated page address (anything outside /api that isn't a static
+// file ends up at the Worker): a small page with a way back, not a JSON error.
+export function notFoundPage(): Response {
+  return landingPage("Page not found", "There is nothing at this address.", undefined, 404);
 }
 
 // The token for a confirm/unsubscribe request: the query string (the emailed
@@ -465,12 +474,15 @@ export async function handleCanTest(req: Request, env: Env): Promise<Response> {
   const sessionEmail = await getSession(req, env);
   const ok = !!sessionEmail || (!!env.CONTROL_TOKEN && constantTimeEqualString(bearer(req), env.CONTROL_TOKEN));
   const via = sessionEmail ? "session" : ok ? "token" : null;
-  const [linked, threshold] = await Promise.all([
+  const [linked, threshold, lastSpeedTs] = await Promise.all([
     agentLink(env)
       .fetch("https://do/connected")
       .then((r) => r.json() as Promise<{ connected: boolean }>)
       .catch(() => ({ connected: false })),
     liveSpeedThreshold(env),
+    // Owner only: what the page watches after "Test now" to see the new sample
+    // land (one index lookup; /api/status is edge-cached and can't show it).
+    ok ? latestSpeedtestTs(env.DB) : null,
   ]);
   return json(
     {
@@ -480,6 +492,7 @@ export async function handleCanTest(req: Request, env: Env): Promise<Response> {
       ssoConfigured: ssoConfigured(env),
       email: sessionEmail ?? null,
       speedThreshold: threshold,
+      lastSpeedTs,
     },
     { headers: { "cache-control": "no-store" } },
   );
@@ -528,10 +541,18 @@ export async function handleAgentWs(req: Request, env: Env): Promise<Response> {
 }
 
 // GET /api/status — public snapshot the page polls. Cached 120s at the edge.
+//
+// `?fresh=1` from the signed-in owner (or the control token) skips the cached
+// copy and rebuilds it. The page asks for that once an on-demand speed test has
+// finished: the cached snapshot can be up to two minutes old, so the new result
+// used to stay invisible and the "Test now" button gave up waiting for it. For
+// everyone else the parameter is ignored, so it can't be used to force D1 reads.
 export async function handleStatus(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const cache = caches.default;
-  const cacheKey = new Request(new URL("/api/status", req.url).toString(), { method: "GET" });
-  const hit = await cache.match(cacheKey);
+  const url = new URL(req.url);
+  const cacheKey = new Request(new URL("/api/status", url).toString(), { method: "GET" });
+  const fresh = url.searchParams.get("fresh") === "1" && (await authorize(req, env)).ok;
+  const hit = fresh ? undefined : await cache.match(cacheKey);
   if (hit) return hit;
 
   const now = Date.now();

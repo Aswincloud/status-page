@@ -143,7 +143,7 @@ describe("owner controls", () => {
   it("can-test reports who is signed in, the agent link and the live threshold", async () => {
     await setControl(db(), "speed_alert_mbps", "123");
     const anon = await (await call("/api/can-test")).json();
-    expect(anon).toEqual({ canTest: false, via: null, agentOnline: false, ssoConfigured: true, email: null, speedThreshold: 123 });
+    expect(anon).toEqual({ canTest: false, via: null, agentOnline: false, ssoConfigured: true, email: null, speedThreshold: 123, lastSpeedTs: null });
 
     const owner = await call("/api/can-test", { headers: { cookie: await sessionCookie() } });
     expect(owner.headers.get("cache-control")).toBe("no-store");
@@ -151,6 +151,27 @@ describe("owner controls", () => {
 
     const token = await (await call("/api/can-test", { headers: { authorization: `Bearer ${CONTROL}` } })).json();
     expect(token).toMatchObject({ canTest: true, via: "token", email: null });
+  });
+
+  it("can-test tells only the owner when the newest speed sample arrived", async () => {
+    const owner = async () => (await (await call("/api/can-test", { headers: { cookie: await sessionCookie() } })).json()) as { lastSpeedTs: number | null };
+    expect((await owner()).lastSpeedTs).toBeNull(); // no samples yet
+
+    const before = Date.now();
+    const post = await call("/api/speedtest", {
+      method: "POST",
+      headers: { authorization: `Bearer ${INGEST}`, "content-type": "application/json" },
+      body: JSON.stringify({ download_mbps: 300, upload_mbps: 300 }),
+    });
+    expect(post.status).toBe(200);
+    expect((await owner()).lastSpeedTs).toBeGreaterThanOrEqual(before);
+
+    const token = (await (await call("/api/can-test", { headers: { authorization: `Bearer ${CONTROL}` } })).json()) as { lastSpeedTs: number | null };
+    expect(token.lastSpeedTs).toBeGreaterThanOrEqual(before);
+    const anon = (await (await call("/api/can-test")).json()) as { lastSpeedTs: number | null };
+    expect(anon.lastSpeedTs).toBeNull();
+    const stranger = (await (await call("/api/can-test", { headers: { cookie: await sessionCookie("someone@example.test") } })).json()) as { lastSpeedTs: number | null };
+    expect(stranger.lastSpeedTs).toBeNull();
   });
 
   it("request-test is 401 without auth and 503 when the agent is offline (no cooldown consumed)", async () => {

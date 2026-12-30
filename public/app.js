@@ -47,17 +47,22 @@
   let sessionEmail = null; // signed-in email (null if not signed in)
   let speedThreshold = null; // current low-speed alert threshold (Mbps)
 
+  // The owner state (never edge-cached). Returns the time of the newest speed
+  // sample, which the server includes for the owner only; null otherwise.
   async function refreshCanTest() {
+    let newestSpeedTs = null;
     try {
       const res = await fetch("/api/can-test", { cache: "no-store" });
       const j = await res.json();
+      newestSpeedTs = j.lastSpeedTs ?? null;
       canTest = !!j.canTest;
       agentOnline = !!j.agentOnline;
       ssoConfigured = !!j.ssoConfigured;
       sessionEmail = j.email || null;
       speedThreshold = j.speedThreshold ?? null;
     } catch {
-      canTest = false;
+      // A failed request says nothing about who is signed in: keep the state
+      // (the server checks every owner action anyway).
     }
     reflectUnlock();
     reflectSubscribe(); // prefill email + reveal threshold editor when signed in
@@ -69,6 +74,7 @@
       prevCanTest = canTest;
       if (lastSpeedData) renderSpeed(lastSpeedData);
     }
+    return newestSpeedTs;
   }
   let prevCanTest = false;
 
@@ -190,6 +196,7 @@
     const thrInput = $("#thr-input");
     const thrSave = $("#thr-save");
     const thrMsg = $("#thr-msg");
+    const subText = $("#sub-modal-text");
     if (!openBtn || !modal || !form) return;
 
     const showMsg = (text, kind) => {
@@ -247,6 +254,10 @@
       if (sessionEmail && document.activeElement !== email && !email.value) {
         email.value = sessionEmail;
       }
+      // Say what "slow" means: the threshold is a number, so show it.
+      if (subText && speedThreshold != null) {
+        subText.textContent = `Get an email if the home connection's download or upload speed drops below ${speedThreshold} Mbps.`;
+      }
       if (thr) {
         thr.hidden = !canTest;
         if (canTest && speedThreshold != null && document.activeElement !== thrInput) {
@@ -280,8 +291,11 @@
           showMsg("Too many sign-ups right now — please try again later.", "err");
         } else if (res.status === 503) {
           showMsg("Email alerts aren't available right now.", "err");
-        } else {
+        } else if (res.status === 400) {
           showMsg("That doesn't look like a valid email.", "err");
+        } else {
+          // A server error is not the visitor's typo.
+          showMsg("Something went wrong — please try again later.", "err");
         }
       } catch {
         showMsg("Network error — please try again.", "err");
@@ -312,6 +326,7 @@
           if (res.ok) {
             const j = await res.json();
             speedThreshold = j.mbps;
+            reflectSubscribe();
             thrMsg.textContent = `Saved · alert below ${j.mbps} Mbps`;
             thrMsg.className = "thr-msg ok";
           } else if (res.status === 401) {
@@ -383,13 +398,22 @@
 
   // ---- on-demand speed test ----
   let testing = false;
+  let requesting = false; // between the click and the server's answer
   let testPollTimer = null;
   let lastSpeedTs = null; // ts of the latest speed sample seen (to detect a fresh one)
   let lastSpeedData = null; // last speed payload, so we can re-render when canTest flips
 
   async function requestSpeedTest() {
-    if (!canTest || testing) return;
-    const baselineTs = lastSpeedTs;
+    if (!canTest || testing || requesting) return;
+    requesting = true;
+    // The newest sample as of now, straight from the server. (The snapshot on
+    // screen can be two minutes old and may be missing a scheduled test that
+    // has run since, which would then be mistaken for the result of this one.)
+    const baselineTs = (await refreshCanTest()) ?? lastSpeedTs;
+    if (!canTest) {
+      requesting = false;
+      return;
+    }
     let res;
     try {
       // Session cookie carries authorization (sign-in only); no header needed.
@@ -397,6 +421,8 @@
     } catch {
       setTestBtn("error", "Network error");
       return;
+    } finally {
+      requesting = false;
     }
     if (res.status === 429) {
       const j = await res.json().catch(() => ({}));
@@ -420,16 +446,27 @@
       return;
     }
     // queued — pushed to the agent over WS; wait for a fresh sample (~30s test).
+    //
+    // /api/status is cached at the edge for two minutes, so polling it could not
+    // see the new sample in time: the button usually ended on "Still running…"
+    // although the test had finished. Watch the small uncached owner endpoint
+    // instead, and once the sample is in, fetch one uncached snapshot.
     testing = true;
     setTestBtn("testing");
     let waited = 0;
+    let polling = false;
     clearInterval(testPollTimer);
     testPollTimer = setInterval(async () => {
+      if (polling) return; // a slow reply must not stack up requests
+      polling = true;
       waited += 5;
-      await tick();
-      if (lastSpeedTs && lastSpeedTs !== baselineTs) {
+      const newest = await refreshCanTest();
+      polling = false;
+      if (!testing) return;
+      if (newest != null && (baselineTs == null || newest > baselineTs)) {
         testing = false;
         clearInterval(testPollTimer);
+        await tick({ fresh: true });
         setTestBtn("done");
         setTimeout(() => setTestBtn("idle"), 3000);
       } else if (waited > 90) {
@@ -493,6 +530,13 @@
       minute: "2-digit",
       hour12: true,
     });
+  }
+
+  // The end of a range that began at `from`: just the time when it is the same
+  // day ("Dec 30, 01:12 PM → 01:27 PM"), date and time otherwise.
+  function fmtRangeEnd(from, to) {
+    if (new Date(from).toDateString() !== new Date(to).toDateString()) return fmtDate(to);
+    return new Date(to).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: true });
   }
 
   // 12-hour clock (e.g. "3:05 PM") — shared by chart axes and hover tooltips.
@@ -988,6 +1032,19 @@
   const MINOR_UPTIME = 99;
   const dayClass = (d) => (d.state === "partial" && d.uptime != null && d.uptime >= MINOR_UPTIME ? "minor" : d.state);
 
+  // "98.99% up" is hard to picture; "about 15m down" is not. The share of
+  // failed checks times the length of the day (so far, for today). Left out for
+  // a monitor's first day, when checks may not have covered the whole day.
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  function downtimeNote(d, firstDay) {
+    if (firstDay || d.uptime == null || d.uptime >= 100) return "";
+    const covered = Math.min(DAY_MS, Math.max(0, Date.now() - d.day));
+    const downMs = (1 - d.uptime / 100) * covered;
+    if (downMs < 60_000) return " · under 1m down";
+    const mins = Math.round(downMs / 60_000);
+    return ` · about ${mins < 60 ? mins + "m" : Math.floor(mins / 60) + "h " + (mins % 60) + "m"} down`;
+  }
+
   let cardUid = 0; // per-render id for SVG defs/hover lookup (never monitor-supplied text)
   function renderCard(m, lineDown) {
     const card = document.createElement("div");
@@ -1001,12 +1058,13 @@
     const subline = m.display ?? `${m.type} · ${m.target}`;
 
     // day bar
+    const firstTracked = m.days.findIndex((d) => d.state !== "nodata");
     const dayHtml = m.days
-      .map((d) => {
+      .map((d, i) => {
         const label =
           d.state === "nodata"
             ? "No data"
-            : `${d.uptime != null ? uptimeNum(d.uptime) + "% up" : ""}`;
+            : `${d.uptime != null ? uptimeNum(d.uptime) + "% up" + downtimeNote(d, i === firstTracked) : ""}`;
         const date = new Date(d.day).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
         return `<div class="day ${dayClass(d)}" data-tip="${date} · ${label || d.state}"></div>`;
       })
@@ -1106,7 +1164,7 @@
             <div class="incident-name">${escapeHtml(inc.monitor_name)} ${ongoing ? "is down" : "outage"}${
               inc.silent ? ` <span class="incident-tag">during internet outage</span>` : ""
             }</div>
-            <div class="incident-when">${fmtDate(inc.started_at)}${ongoing ? "" : " → " + fmtDate(inc.resolved_at)}</div>
+            <div class="incident-when">${fmtDate(inc.started_at)}${ongoing ? "" : " → " + fmtRangeEnd(inc.started_at, inc.resolved_at)}</div>
           </div>
           <div class="incident-dur ${ongoing ? "ongoing" : ""}">${ongoing ? "ongoing · " + dur : dur}</div>
         </li>`;
@@ -1152,9 +1210,11 @@
     if (!lastGeneratedAt) return;
     $("#updated").textContent = `Updated ${relTime(lastGeneratedAt)}${refreshFailed ? " · refresh failed" : ""}`;
   }
-  async function tick() {
+  // `fresh` asks the server to skip its cached snapshot; it only does so for
+  // the signed-in owner (used right after an on-demand speed test).
+  async function tick(opts) {
     try {
-      const res = await fetch("/api/status", { cache: "no-store" });
+      const res = await fetch(opts && opts.fresh === true ? "/api/status?fresh=1" : "/api/status", { cache: "no-store" });
       if (!res.ok) throw new Error("status " + res.status);
       const data = await res.json();
 
