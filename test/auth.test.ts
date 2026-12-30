@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { signRelay, signToken } from "@aswincloud/auth";
 import { getSession } from "../src/auth";
 import { setControl } from "../src/db";
@@ -270,5 +270,52 @@ describe("agent link (Durable Object)", () => {
     // Cooldown now applies.
     expect((await call("/api/request-test", { method: "POST", headers: { authorization: `Bearer ${CONTROL}` } })).status).toBe(429);
     ws.close(1000, "done");
+  });
+
+  const link = async () => {
+    const r = await call("/api/agent-ws", { headers: { upgrade: "websocket", authorization: `Bearer ${INGEST}` } });
+    expect(r.status).toBe(101);
+    const ws = r.webSocket!;
+    ws.accept();
+    const messages: string[] = [];
+    ws.addEventListener("message", (e) => messages.push(String(e.data)));
+    const closed = new Promise<CloseEvent>((resolve) => ws.addEventListener("close", resolve, { once: true }));
+    return { ws, messages, closed };
+  };
+  const online = async () => ((await (await call("/api/can-test")).json()) as { agentOnline: boolean }).agentOnline;
+  const requestTest = () => call("/api/request-test", { method: "POST", headers: { authorization: `Bearer ${CONTROL}` } });
+
+  it("reports the agent offline once it has disconnected", async () => {
+    const a = await link();
+    expect(await online()).toBe(true);
+    a.ws.close(1000, "bye");
+    await a.closed;
+    await vi.waitFor(async () => expect(await online()).toBe(false));
+    expect((await requestTest()).status).toBe(503);
+  });
+
+  it("a reconnecting agent replaces the old link, and commands go to the new one", async () => {
+    const first = await link();
+    const second = await link();
+    const ev = await first.closed;
+    expect(ev.code).toBe(1000);
+    expect(ev.reason).toBe("replaced");
+    expect(await online()).toBe(true);
+
+    expect((await requestTest()).status).toBe(200);
+    await vi.waitFor(() => expect(second.messages.map((m) => JSON.parse(m).cmd)).toEqual(["run"]));
+    expect(first.messages).toEqual([]);
+    second.ws.close(1000, "done");
+    await second.closed;
+  });
+
+  it("answers a heartbeat that isn't byte-for-byte the usual one", async () => {
+    const a = await link();
+    a.ws.send('{ "cmd": "ping" }');
+    await vi.waitFor(() => expect(a.messages).toEqual(['{"cmd":"pong"}']));
+    a.ws.send("not json"); // ignored, link stays up
+    expect(await online()).toBe(true);
+    a.ws.close(1000, "done");
+    await a.closed;
   });
 });
