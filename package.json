@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:prober": "node --test prober/prober.test.js",
+    "test:speedagent": "node --test speedagent/agent.test.js",
     "test:e2e": "playwright test"
   },
   "devDependencies": {
