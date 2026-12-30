@@ -78,6 +78,18 @@ describe("notify: channel dispatch", () => {
     expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
     expect(html).toContain("a&amp;b");
   });
+
+  it("sends monitor fields to Slack as plain text, not markup", async () => {
+    await notify(testEnv(), monitorRow({ name: "<!channel> A & B", target: "https://x.example.test/?a=1&b=<2>" }), { kind: "down", since: 0 });
+    const body = net.to("slack.com")[0].body;
+    const sent = JSON.stringify(body);
+    expect(sent).not.toContain("<!channel>");
+    expect(body.text).toBe("🔴 &lt;!channel&gt; A &amp; B is DOWN");
+    expect(body.blocks[0].text.text).toContain("&lt;!channel&gt; A &amp; B is DOWN since");
+    expect(body.blocks[1].elements[0].text).toBe("http · https://x.example.test/?a=1&amp;b=&lt;2&gt;");
+    // The one link the message is meant to carry is still a link.
+    expect(body.blocks[1].elements[1].text).toBe("<https://status.aswincloud.com|View status page>");
+  });
 });
 
 describe("speed threshold", () => {
