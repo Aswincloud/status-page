@@ -411,3 +411,30 @@ test("a page address that doesn't exist shows a 404 page with a link home", asyn
   await page.getByRole("link", { name: /status page/ }).click();
   await expect(page.locator("#overall-title")).toBeVisible();
 });
+
+test("UI: an unchanged banner is left alone on a refresh (the live region isn't re-announced)", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#overall-title")).toHaveText("Internet up · service issue");
+  await page.evaluate(() => {
+    (window as any).__bannerChanges = 0;
+    new MutationObserver((list) => ((window as any).__bannerChanges += list.length)).observe(document.querySelector("#overall")!, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  });
+  // Coming back to the tab triggers a refresh; wait until it has rendered.
+  const refreshed = page.waitForResponse("**/api/status");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await refreshed;
+  await expect.poll(() => page.evaluate(() => document.querySelector("#monitors")!.getAttribute("aria-busy"))).toBeNull();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => (window as any).__bannerChanges)).toBe(0);
+  // ...and a real change still gets through.
+  await page.route("**/api/status", (route) =>
+    route.fulfill({ json: { generated_at: Date.now(), overall: "unknown", monitors: [], incidents: [], speed: { latest: null, series: [] } } }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator("#overall-title")).toHaveText("No monitors yet");
+  expect(await page.evaluate(() => (window as any).__bannerChanges)).toBeGreaterThan(0);
+});

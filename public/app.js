@@ -667,10 +667,23 @@
   }
 
   // ---- overall banner ----
+  // The banner is a live region (aria-live), and it is rendered again on every
+  // poll. Assigning textContent replaces the text node even when the words are
+  // the same, which a screen reader can take as news and read out again, once a
+  // minute. Writes go through this so that only a real change touches the DOM.
+  const onChangeOnly = (node) => ({
+    get textContent() {
+      return node.textContent;
+    },
+    set textContent(v) {
+      if (node.textContent !== v) node.textContent = v;
+    },
+  });
+
   function renderOverall(data) {
     const el = $("#overall");
-    const title = $("#overall-title");
-    const sub = $("#overall-sub");
+    const title = onChangeOnly($("#overall-title"));
+    const sub = onChangeOnly($("#overall-sub"));
     el.className = "overall";
     const line = data.monitors.filter((m) => m.group === "internet");
     const services = data.monitors.filter((m) => m.group !== "internet");
