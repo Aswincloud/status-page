@@ -1,6 +1,7 @@
 // Worker entry: fetch() router for /api/* + scheduled() cron watchdog.
 // Static assets (the page) are served by Cloudflare before the Worker runs,
-// per the `assets.run_worker_first` config — so only /api/* reaches here.
+// per the `assets.run_worker_first` config — so only /api/* reaches here, plus
+// any other path that matches no static file.
 
 import {
   Env,
@@ -36,6 +37,7 @@ import {
   handleSubscribe,
   handleSubscribeConfirm,
   handleUnsubscribe,
+  notFoundPage,
 } from "./api";
 import { handleFeed } from "./feed";
 import { handleCallback, handleLogin, handleLogout, handleProviders } from "./auth";
@@ -93,7 +95,11 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     return new Response("ok", { headers: { "content-type": "text/plain" } });
   }
 
-  // Anything else under /api is a 404; non-api routes never reach the Worker.
+  // A path outside /api that matched no static file: someone following a bad
+  // link in a browser. (HEAD/GET only; anything else gets the JSON below.)
+  if (!p.startsWith("/api/") && p !== "/api" && (req.method === "GET" || req.method === "HEAD")) return notFoundPage();
+
+  // Anything else is a JSON 404.
   return new Response(JSON.stringify({ error: "not found" }), {
     status: 404,
     headers: { "content-type": "application/json" },

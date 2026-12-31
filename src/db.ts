@@ -344,6 +344,12 @@ export async function insertSpeedtest(
     .run();
 }
 
+// Time of the newest speed sample (null if none). MAX over idx_speedtests_ts.
+export async function latestSpeedtestTs(db: D1Database): Promise<number | null> {
+  const row = await db.prepare(`SELECT MAX(ts) AS ts FROM speedtests`).first<{ ts: number | null }>();
+  return row?.ts ?? null;
+}
+
 export async function pruneOldSpeedtests(db: D1Database, olderThan: number): Promise<void> {
   await db.prepare(`DELETE FROM speedtests WHERE ts < ?`).bind(olderThan).run();
 }
@@ -420,6 +426,32 @@ export async function upsertPendingSubscriber(
          created_at = excluded.created_at`,
     )
     .bind(email, confirmToken, unsubToken, now)
+    .run();
+}
+
+// Undo upsertPendingSubscriber after its confirmation email could not be sent:
+// a new row is removed, an older pending one gets back the token and time it had
+// (the link in the email that did go out earlier keeps working). Matches on the
+// token just written, so a row that has changed since is left alone.
+export async function rollbackPendingSubscriber(
+  db: D1Database,
+  email: string,
+  writtenToken: string,
+  previous: { confirm_token: string; created_at: number } | null,
+): Promise<void> {
+  if (!previous) {
+    await db
+      .prepare(`DELETE FROM subscribers WHERE email = ? AND status = 'pending' AND confirm_token = ?`)
+      .bind(email, writtenToken)
+      .run();
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE subscribers SET confirm_token = ?, created_at = ?
+       WHERE email = ? AND status = 'pending' AND confirm_token = ?`,
+    )
+    .bind(previous.confirm_token, previous.created_at, email, writtenToken)
     .run();
 }
 

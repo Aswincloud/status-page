@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { STALE_MS } from "../src/db";
-import { call, freshOrigin, ingest, internet, rows, service } from "./helpers";
+import { CONTROL, call, freshOrigin, ingest, internet, rows, service, sessionCookie } from "./helpers";
 
 type Status = {
   overall: string;
@@ -98,6 +98,30 @@ describe("GET /api/status caching", () => {
     await ingest([service(false)]);
     const busted = (await (await call("/api/status?x=1", {}, undefined, origin)).json()) as Status;
     expect(busted.overall).toBe("unknown");
+  });
+
+  it("?fresh=1 skips the cached snapshot for the owner only, and refreshes it for everyone", async () => {
+    const origin = freshOrigin();
+    await ingest([service(true)]);
+    expect((await status(origin)).overall).toBe("operational");
+    await ingest([service(false)]);
+
+    const get = async (init: RequestInit) => (await (await call("/api/status?fresh=1", init, undefined, origin)).json()) as Status;
+    // A visitor, a signed-in non-owner and a wrong token all get the cached copy.
+    expect((await get({})).overall).toBe("operational");
+    expect((await get({ headers: { cookie: await sessionCookie("someone@example.test") } })).overall).toBe("operational");
+    expect((await get({ headers: { authorization: "Bearer wrong" } })).overall).toBe("operational");
+    // Only fresh=1 is the switch.
+    expect(((await (await call("/api/status?fresh=0", { headers: { cookie: await sessionCookie() } }, undefined, origin)).json()) as Status).overall).toBe("operational");
+
+    const owner = await call("/api/status?fresh=1", { headers: { cookie: await sessionCookie() } }, undefined, origin);
+    expect(owner.headers.get("cache-control")).toBe("public, max-age=120");
+    expect(((await owner.json()) as Status).overall).toBe("major");
+    // The rebuilt snapshot replaced the cached one.
+    expect((await status(origin)).overall).toBe("major");
+
+    await ingest([service(true)]);
+    expect((await get({ headers: { authorization: `Bearer ${CONTROL}` } })).overall).toBe("operational");
   });
 });
 

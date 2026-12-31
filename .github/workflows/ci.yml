@@ -43,6 +43,8 @@ jobs:
       - run: npm test
       # Black-box tests of the Docker prober (plain Node, 127.0.0.1 only).
       - run: npm run test:prober
+      # Same for the home speed agent (fake speedtest binary, 127.0.0.1 only).
+      - run: npm run test:speedagent
 
   e2e:
     name: E2E

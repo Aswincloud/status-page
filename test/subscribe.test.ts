@@ -122,6 +122,34 @@ describe("POST /api/subscribe", () => {
     expect(await (await press(`/api/subscribe/confirm?token=${before.confirm_token}`)).text()).toContain("Link expired");
   });
 
+  it("says so when the confirmation email can't be sent, and a retry right away works", async () => {
+    net.overrides.push((c) => (new URL(c.url).host === "api.resend.com" ? new Response("quota", { status: 429 }) : undefined));
+    const failed = await subscribe("alice@example.test");
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: "send_failed" });
+    expect(await subs()).toEqual([]); // no unverified address left behind
+
+    net.overrides.length = 0;
+    const retry = await subscribe("alice@example.test");
+    expect(await retry.json()).toEqual({ ok: true, status: "pending" });
+    const [s] = await subs();
+    expect(tokenFrom(mails().at(-1).text, "confirm")).toBe(s.confirm_token);
+  });
+
+  it("a failed re-send keeps the link from the earlier email valid", async () => {
+    await subscribe("alice@example.test");
+    const [first] = await subs();
+    // Past the resend gap, so the next request tries to mail a new link.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + CONFIRM_RESEND_GAP_MS + 1000);
+    net.overrides.push((c) => (new URL(c.url).host === "api.resend.com" ? new Response("down", { status: 500 }) : undefined));
+    expect((await subscribe("alice@example.test")).status).toBe(502);
+    expect(await subs()).toEqual([first]);
+    net.overrides.length = 0;
+
+    expect((await press(`/api/subscribe/confirm?token=${first.confirm_token}`)).status).toBe(200);
+    expect((await subs())[0].status).toBe("active");
+  });
+
   it("rate-limits new pending subscribes to 5 a minute", async () => {
     for (let i = 0; i < 5; i++) expect((await subscribe(`u${i}@example.test`)).status).toBe(200);
     const r = await subscribe("u5@example.test");

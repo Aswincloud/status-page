@@ -348,3 +348,93 @@ test("UI: a failing line check while services still answer is not shown as a ful
   await expect(page.locator("#monitors .pill")).toHaveText("Down"); // the line's own card is unchanged
   expect(decodeURIComponent((await page.locator('link[rel="icon"]').getAttribute("href"))!)).toContain("#ffd60a");
 });
+
+test("UI: day tooltips say how long the downtime was, and same-day incidents don't repeat the date", async ({ page }) => {
+  const today = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+  const noon = new Date();
+  noon.setHours(12, 0, 0, 0);
+  const start = noon.getTime() - 3 * 86_400_000; // local midday: both ends fall on one day in any timezone
+  const monitor = {
+    id: "home-internet", name: "Home Internet", group: "internet", type: null, target: null, display: "ISP fiber",
+    up: true, stale: false, last_checked: Date.now(), last_latency_ms: 20,
+    uptime: { d1: 100, d7: 99.9, d30: 99.9 },
+    days: [
+      { day: today - 4 * 86_400_000, state: "nodata", uptime: null },
+      { day: today - 3 * 86_400_000, state: "partial", uptime: 50 }, // first day with data: coverage unknown
+      { day: today - 2 * 86_400_000, state: "partial", uptime: 99 }, // 1% of 24h
+      { day: today - 86_400_000, state: "partial", uptime: 99.99 },
+      { day: today, state: "up", uptime: 100 },
+    ],
+    latency: [{ ts: Date.now() - 60_000, latency_ms: 20 }, { ts: Date.now(), latency_ms: 20 }],
+  };
+  const incidents = [
+    { monitor_id: "home-internet", monitor_name: "Home Internet", monitor_group: "internet", silent: 0, started_at: start, resolved_at: start + 14 * 60_000 },
+    { monitor_id: "home-internet", monitor_name: "Home Internet", monitor_group: "internet", silent: 0, started_at: start - 86_400_000, resolved_at: start + 60_000 },
+  ];
+  await page.route("**/api/status", (route) =>
+    route.fulfill({ json: { generated_at: Date.now(), overall: "operational", monitors: [monitor], incidents, speed: { latest: null, series: [] } } }),
+  );
+  await page.goto("/");
+  const cells = page.locator("#monitors .day");
+  await expect(cells.nth(0)).toHaveAttribute("data-tip", /· No data$/);
+  await expect(cells.nth(1)).toHaveAttribute("data-tip", /· 50\.00% up$/);
+  await expect(cells.nth(2)).toHaveAttribute("data-tip", /· 99\.00% up · about 14m down$/);
+  await expect(cells.nth(3)).toHaveAttribute("data-tip", /· 99\.99% up · under 1m down$/);
+  await expect(cells.nth(4)).toHaveAttribute("data-tip", /· 100% up$/);
+
+  const when = page.locator("#incident-list .incident-when");
+  await expect(when.nth(0)).toHaveText(/^\w+ \d+, 12:00 PM → 12:14 PM$/);
+  await expect(when.nth(1)).toHaveText(/^\w+ \d+, 12:00 PM → \w+ \d+, 12:01 PM$/);
+});
+
+test("UI: the speed-alerts dialog names the actual threshold", async ({ page }) => {
+  await page.goto("/");
+  await page.locator("#sub-open").click();
+  // 150 = SPEED_ALERT_MBPS from wrangler.jsonc (nothing stored in the control table here).
+  await expect(page.locator("#sub-modal-text")).toHaveText(/drops below 150 Mbps\.$/);
+
+  // A server-side failure isn't reported as the visitor's typo.
+  await page.route("**/api/subscribe", (route) => route.fulfill({ status: 500, json: { error: "internal error" } }));
+  await page.locator("#sub-email").fill("someone@example.test");
+  await page.locator("#sub-submit").click();
+  await expect(page.locator("#sub-msg")).toHaveText(/Something went wrong/);
+  await page.unroute("**/api/subscribe");
+  await page.route("**/api/subscribe", (route) => route.fulfill({ status: 400, json: { error: "invalid_email" } }));
+  await page.locator("#sub-submit").click();
+  await expect(page.locator("#sub-msg")).toHaveText(/valid email/);
+});
+
+test("a page address that doesn't exist shows a 404 page with a link home", async ({ page }) => {
+  const res = await page.goto("/no-such-page");
+  expect(res!.status()).toBe(404);
+  await expect(page.locator("h1")).toHaveText("Page not found");
+  await page.getByRole("link", { name: /status page/ }).click();
+  await expect(page.locator("#overall-title")).toBeVisible();
+});
+
+test("UI: an unchanged banner is left alone on a refresh (the live region isn't re-announced)", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#overall-title")).toHaveText("Internet up · service issue");
+  await page.evaluate(() => {
+    (window as any).__bannerChanges = 0;
+    new MutationObserver((list) => ((window as any).__bannerChanges += list.length)).observe(document.querySelector("#overall")!, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  });
+  // Coming back to the tab triggers a refresh; wait until it has rendered.
+  const refreshed = page.waitForResponse("**/api/status");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await refreshed;
+  await expect.poll(() => page.evaluate(() => document.querySelector("#monitors")!.getAttribute("aria-busy"))).toBeNull();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => (window as any).__bannerChanges)).toBe(0);
+  // ...and a real change still gets through.
+  await page.route("**/api/status", (route) =>
+    route.fulfill({ json: { generated_at: Date.now(), overall: "unknown", monitors: [], incidents: [], speed: { latest: null, series: [] } } }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator("#overall-title")).toHaveText("No monitors yet");
+  expect(await page.evaluate(() => (window as any).__bannerChanges)).toBeGreaterThan(0);
+});

@@ -57,12 +57,17 @@ export async function notify(env: Env, monitor: MonitorRow, ev: AlertEvent): Pro
 }
 
 // ---- Slack (bot token, chat.postMessage) ----
+// Slack reads "&", "<" and ">" as markup: "<!channel>" pings everyone and
+// "<url|text>" is a link with its own label. Monitor names and targets are
+// plain text, so they are sent with those three characters escaped.
+const slackText = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 async function sendSlack(env: Env, monitor: MonitorRow, line: string, ev: AlertEvent): Promise<void> {
   if (!env.SLACK_BOT_TOKEN || !env.SLACK_CHANNEL) return;
 
   const down = ev.kind === "down";
   const emoji = down ? "🔴" : "🟢";
-  const headline = `${emoji} ${monitor.name} ${down ? "is DOWN" : "recovered"}`;
+  const headline = slackText(`${emoji} ${monitor.name} ${down ? "is DOWN" : "recovered"}`);
 
   try {
     const res = await fetch("https://slack.com/api/chat.postMessage", {
@@ -76,11 +81,11 @@ async function sendSlack(env: Env, monitor: MonitorRow, line: string, ev: AlertE
         channel: env.SLACK_CHANNEL,
         text: headline, // fallback / notification text
         blocks: [
-          { type: "section", text: { type: "mrkdwn", text: `*${headline}*\n${line}` } },
+          { type: "section", text: { type: "mrkdwn", text: `*${headline}*\n${slackText(line)}` } },
           {
             type: "context",
             elements: [
-              { type: "mrkdwn", text: `${monitor.type} · ${monitor.target}` },
+              { type: "mrkdwn", text: slackText(`${monitor.type} · ${monitor.target}`) },
               { type: "mrkdwn", text: "<https://status.aswincloud.com|View status page>" },
             ],
           },

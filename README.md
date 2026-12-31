@@ -69,8 +69,11 @@ When the ISP hands out a new IP it's picked up on the next check, instead of aft
 15-minute DDNS TTL, which would otherwise look like an outage. If that lookup can't be
 done (for example the prober's host blocks direct DNS queries), the prober logs
 `fresh DNS for <id> is not working` once and falls back to the system resolver; it
-also logs every `address changed` it sees. A daily "outage" of up to 15 minutes while
-the services stay up is the sign to look for those lines in `docker compose logs`.
+also logs every `address changed` it sees, and each failed check's log line says
+which address was tried (`DOWN[tried 203.0.113.7]`) or that it came from the system
+resolver (`DOWN[address from the system resolver, may be stale]`). A daily "outage"
+of up to 15 minutes while the services stay up is the sign to look for those lines in
+`docker compose logs`.
 
 **Flap damping:** when the first sample agrees with the current state it's reported
 straight away (one connection per cycle). Only a possible flip triggers the 5-sample /
@@ -339,6 +342,9 @@ against a local HTTP server) and `npm run test:e2e` (Playwright against `wrangle
 - Fits comfortably in Cloudflare's **free tier** (Workers + D1 + cron).
 - Raw checks are pruned after **90 days**; uptime % and the day-bar use indexed
   aggregates, and `/api/status` is **edge-cached for 2 minutes** so page loads never re-scan.
+  (The signed-in owner, or the control token, can ask for an uncached snapshot with
+  `/api/status?fresh=1`; the page does this once after a "Test now" so the new result
+  shows straight away. For anyone else the parameter is ignored.)
 - Tunables: `STALE_MS` (2 min) and `RETENTION_MS` (90 d) in `src/db.ts`; check
   interval in `prober/config.json` (`intervalSeconds`).
 - Secrets (`INGEST_TOKEN`, alert credentials) are **Cloudflare Worker secrets** — never committed.
